@@ -1,0 +1,1241 @@
+"use client";
+
+import { useRef, useState, useEffect, useCallback } from "react";
+
+interface Dataset {
+  name: string;
+  files: string[];
+}
+
+type Tool = "brush" | "eraser" | "pan";
+
+const MAX_UNDO = 30;
+const MASK_COLOR: [number, number, number] = [255, 255, 255]; // White overlay
+
+function loadImg(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = reject;
+    img.src = src;
+  });
+}
+
+function grayscaleToColored(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  color: [number, number, number],
+) {
+  const data = ctx.getImageData(0, 0, w, h);
+  const d = data.data;
+  for (let i = 0; i < d.length; i += 4) {
+    if (d[i] > 128) {
+      d[i] = color[0];
+      d[i + 1] = color[1];
+      d[i + 2] = color[2];
+      d[i + 3] = 255;
+    } else {
+      d[i] = 0;
+      d[i + 1] = 0;
+      d[i + 2] = 0;
+      d[i + 3] = 0;
+    }
+  }
+  ctx.putImageData(data, 0, 0);
+}
+
+function lsKey(dataset: string, image: string) {
+  return `vmask:${dataset}:${image}`;
+}
+
+export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
+  // ===================== STATE =====================
+  const [datasetIdx, setDatasetIdx] = useState(0);
+  const [imageIdx, setImageIdx] = useState(0);
+  const [tool, setTool] = useState<Tool>("brush");
+  const [brushSize, setBrushSize] = useState(3);
+  const [maskOpacity, setMaskOpacity] = useState(0.3);
+  const [showMask, setShowMask] = useState(true);
+  const [loading, setLoading] = useState(true);
+  const [dirty, setDirty] = useState(false);
+  const [undoCount, setUndoCount] = useState(0);
+  const [redoCount, setRedoCount] = useState(0);
+  const [zoomDisplay, setZoomDisplay] = useState(100);
+  const [spaceHeld, setSpaceHeld] = useState(false);
+  const [imageInfo, setImageInfo] = useState("");
+  const [autoSaved, setAutoSaved] = useState(false);
+  const [brightness, setBrightness] = useState(0);
+  const [contrast, setContrast] = useState(0);
+  const [noiseSize, setNoiseSize] = useState(50);
+  const [adjustHud, setAdjustHud] = useState(false);
+
+  // ===================== REFS =====================
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const imgCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const maskCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  // View transform
+  const panRef = useRef({ x: 0, y: 0 });
+  const zoomRef = useRef(1);
+
+  // Interaction state
+  const isDrawingRef = useRef(false);
+  const isPanningRef = useRef(false);
+  const isAdjustingRef = useRef(false);
+  const adjustStartRef = useRef({ x: 0, y: 0, brightness: 0, contrast: 0 });
+  const lastPosRef = useRef({ x: 0, y: 0 });
+  const mouseRef = useRef({ x: -1000, y: -1000 });
+  const spaceRef = useRef(false);
+  const prevToolRef = useRef<Tool | null>(null);
+
+  // State mirrors for canvas render (avoid stale closures)
+  const toolRef = useRef<Tool>("brush");
+  const brushSizeRef = useRef(3);
+  const showMaskRef = useRef(true);
+  const maskOpacityRef = useRef(0.3);
+  const dirtyRef = useRef(false);
+  const brightnessRef = useRef(0);
+  const contrastRef = useRef(0);
+
+  // History
+  const undoStackRef = useRef<ImageData[]>([]);
+  const redoStackRef = useRef<ImageData[]>([]);
+
+  // Render scheduling
+  const rafRef = useRef(0);
+
+  // Function refs (for keyboard handler)
+  const saveMaskFnRef = useRef<() => void>(() => {});
+  const autoSaveFnRef = useRef<() => void>(() => {});
+
+  // ===================== DERIVED =====================
+  const dataset = datasets[datasetIdx];
+  const imageName = dataset.files[imageIdx];
+
+  // ===================== SYNC STATE → REFS =====================
+  useEffect(() => {
+    toolRef.current = tool;
+  }, [tool]);
+  useEffect(() => {
+    brushSizeRef.current = brushSize;
+  }, [brushSize]);
+  useEffect(() => {
+    showMaskRef.current = showMask;
+  }, [showMask]);
+  useEffect(() => {
+    maskOpacityRef.current = maskOpacity;
+  }, [maskOpacity]);
+  useEffect(() => {
+    dirtyRef.current = dirty;
+  }, [dirty]);
+  useEffect(() => {
+    brightnessRef.current = brightness;
+  }, [brightness]);
+  useEffect(() => {
+    contrastRef.current = contrast;
+  }, [contrast]);
+
+  // ===================== RENDER =====================
+  const render = useCallback(() => {
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext("2d");
+    const imgCanvas = imgCanvasRef.current;
+    const maskCanvas = maskCanvasRef.current;
+    if (!canvas || !ctx || !imgCanvas || !maskCanvas) return;
+
+    const { x: px, y: py } = panRef.current;
+    const z = zoomRef.current;
+
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = "#0f172a";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    ctx.save();
+    ctx.translate(px, py);
+    ctx.scale(z, z);
+    ctx.imageSmoothingEnabled = z < 4;
+
+    // Original image with brightness/contrast
+    const br = brightnessRef.current;
+    const ct = contrastRef.current;
+    if (br !== 0 || ct !== 0) {
+      ctx.filter = `brightness(${1 + br / 100}) contrast(${1 + ct / 100})`;
+    }
+    ctx.drawImage(imgCanvas, 0, 0);
+    ctx.filter = "none";
+
+    // Mask overlay
+    if (showMaskRef.current) {
+      ctx.globalAlpha = maskOpacityRef.current;
+      ctx.drawImage(maskCanvas, 0, 0);
+      ctx.globalAlpha = 1;
+    }
+
+    // Image border
+    ctx.strokeStyle = "rgba(255,255,255,0.15)";
+    ctx.lineWidth = 1 / z;
+    ctx.strokeRect(0, 0, imgCanvas.width, imgCanvas.height);
+
+    ctx.restore();
+
+    // Brush cursor
+    const { x: mx, y: my } = mouseRef.current;
+    if (mx >= 0 && my >= 0 && !isPanningRef.current) {
+      const activeTool = spaceRef.current ? "pan" : toolRef.current;
+      if (activeTool !== "pan") {
+        const realR = (brushSizeRef.current / 2) * z;
+        const displayR = Math.max(3, realR); // Minimum 3px so cursor is always visible
+
+        // Outer circle (actual brush size)
+        ctx.beginPath();
+        ctx.arc(mx, my, displayR, 0, Math.PI * 2);
+        ctx.strokeStyle =
+          activeTool === "eraser"
+            ? "rgba(255,120,120,0.9)"
+            : "rgba(120,255,120,0.9)";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        // Dark outline for contrast
+        ctx.beginPath();
+        ctx.arc(mx, my, displayR + 1, 0, Math.PI * 2);
+        ctx.strokeStyle = "rgba(0,0,0,0.4)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        // Center dot
+        ctx.beginPath();
+        ctx.arc(mx, my, 1.5, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(255,255,255,0.8)";
+        ctx.fill();
+      }
+    }
+  }, []);
+
+  const requestRender = useCallback(() => {
+    cancelAnimationFrame(rafRef.current);
+    rafRef.current = requestAnimationFrame(render);
+  }, [render]);
+
+  // ===================== COORDINATE CONVERSION =====================
+  const screenToImage = useCallback((sx: number, sy: number) => {
+    const { x: px, y: py } = panRef.current;
+    const z = zoomRef.current;
+    return { x: (sx - px) / z, y: (sy - py) / z };
+  }, []);
+
+  // ===================== DRAWING =====================
+  const drawStroke = useCallback(
+    (x0: number, y0: number, x1: number, y1: number) => {
+      const maskCanvas = maskCanvasRef.current;
+      if (!maskCanvas) return;
+      const ctx = maskCanvas.getContext("2d")!;
+      const size = brushSizeRef.current;
+      const currentTool = toolRef.current;
+
+      if (currentTool === "eraser") {
+        ctx.globalCompositeOperation = "destination-out";
+        ctx.fillStyle = "rgba(0,0,0,1)";
+      } else {
+        ctx.globalCompositeOperation = "source-over";
+        ctx.fillStyle = `rgba(${MASK_COLOR[0]},${MASK_COLOR[1]},${MASK_COLOR[2]},1)`;
+      }
+
+      const dist = Math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2);
+      const steps = Math.max(1, Math.ceil(dist / (size * 0.25)));
+
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const x = x0 + (x1 - x0) * t;
+        const y = y0 + (y1 - y0) * t;
+        ctx.beginPath();
+        ctx.arc(x, y, size / 2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.globalCompositeOperation = "source-over";
+    },
+    [],
+  );
+
+  // ===================== HISTORY =====================
+  const pushUndo = useCallback(() => {
+    const mc = maskCanvasRef.current;
+    if (!mc) return;
+    const ctx = mc.getContext("2d")!;
+    undoStackRef.current.push(
+      ctx.getImageData(0, 0, mc.width, mc.height),
+    );
+    if (undoStackRef.current.length > MAX_UNDO) undoStackRef.current.shift();
+    redoStackRef.current = [];
+    setUndoCount(undoStackRef.current.length);
+    setRedoCount(0);
+  }, []);
+
+  const undo = useCallback(() => {
+    const mc = maskCanvasRef.current;
+    if (!mc || !undoStackRef.current.length) return;
+    const ctx = mc.getContext("2d")!;
+    redoStackRef.current.push(
+      ctx.getImageData(0, 0, mc.width, mc.height),
+    );
+    ctx.putImageData(undoStackRef.current.pop()!, 0, 0);
+    setUndoCount(undoStackRef.current.length);
+    setRedoCount(redoStackRef.current.length);
+    setDirty(true);
+    requestRender();
+    // Auto-save after undo
+    setTimeout(() => autoSaveFnRef.current(), 0);
+  }, [requestRender]);
+
+  const redo = useCallback(() => {
+    const mc = maskCanvasRef.current;
+    if (!mc || !redoStackRef.current.length) return;
+    const ctx = mc.getContext("2d")!;
+    undoStackRef.current.push(
+      ctx.getImageData(0, 0, mc.width, mc.height),
+    );
+    ctx.putImageData(redoStackRef.current.pop()!, 0, 0);
+    setUndoCount(undoStackRef.current.length);
+    setRedoCount(redoStackRef.current.length);
+    setDirty(true);
+    requestRender();
+    // Auto-save after redo
+    setTimeout(() => autoSaveFnRef.current(), 0);
+  }, [requestRender]);
+
+  // ===================== FIT VIEW =====================
+  const fitToView = useCallback(() => {
+    const canvas = canvasRef.current;
+    const ic = imgCanvasRef.current;
+    if (!canvas || !ic) return;
+    const scale =
+      Math.min(canvas.width / ic.width, canvas.height / ic.height) * 0.95;
+    zoomRef.current = scale;
+    setZoomDisplay(Math.round(scale * 100));
+    panRef.current = {
+      x: (canvas.width - ic.width * scale) / 2,
+      y: (canvas.height - ic.height * scale) / 2,
+    };
+    requestRender();
+  }, [requestRender]);
+
+  // ===================== AUTO-SAVE (localStorage) =====================
+  const autoSave = useCallback(() => {
+    const mc = maskCanvasRef.current;
+    if (!mc) return;
+    try {
+      const key = lsKey(dataset.name, imageName);
+      localStorage.setItem(key, mc.toDataURL("image/png"));
+      setAutoSaved(true);
+    } catch {
+      // localStorage full — silently fail
+    }
+  }, [dataset.name, imageName]);
+
+  // Keep ref in sync
+  useEffect(() => {
+    autoSaveFnRef.current = autoSave;
+  }, [autoSave]);
+
+  const clearAutoSave = useCallback(() => {
+    try {
+      localStorage.removeItem(lsKey(dataset.name, imageName));
+      setAutoSaved(false);
+    } catch {
+      // ignore
+    }
+  }, [dataset.name, imageName]);
+
+  // ===================== SAVE MASK =====================
+  const saveMask = useCallback(() => {
+    const mc = maskCanvasRef.current;
+    if (!mc) return;
+
+    const out = document.createElement("canvas");
+    out.width = mc.width;
+    out.height = mc.height;
+    const ctx = out.getContext("2d")!;
+
+    const src = mc.getContext("2d")!.getImageData(0, 0, mc.width, mc.height);
+    const dst = ctx.createImageData(mc.width, mc.height);
+
+    for (let i = 0; i < src.data.length; i += 4) {
+      const val = src.data[i + 3] > 128 ? 255 : 0;
+      dst.data[i] = val;
+      dst.data[i + 1] = val;
+      dst.data[i + 2] = val;
+      dst.data[i + 3] = 255;
+    }
+
+    ctx.putImageData(dst, 0, 0);
+
+    const link = document.createElement("a");
+    link.download = `${imageName}.png`;
+    link.href = out.toDataURL("image/png");
+    link.click();
+
+    setDirty(false);
+  }, [imageName]);
+
+  useEffect(() => {
+    saveMaskFnRef.current = saveMask;
+  }, [saveMask]);
+
+  // ===================== SAVE TO SERVER (local dev) =====================
+  const saveToServer = useCallback(async () => {
+    const mc = maskCanvasRef.current;
+    if (!mc) return false;
+
+    const out = document.createElement("canvas");
+    out.width = mc.width;
+    out.height = mc.height;
+    const ctx = out.getContext("2d")!;
+
+    const src = mc.getContext("2d")!.getImageData(0, 0, mc.width, mc.height);
+    const dst = ctx.createImageData(mc.width, mc.height);
+
+    for (let i = 0; i < src.data.length; i += 4) {
+      const val = src.data[i + 3] > 128 ? 255 : 0;
+      dst.data[i] = val;
+      dst.data[i + 1] = val;
+      dst.data[i + 2] = val;
+      dst.data[i + 3] = 255;
+    }
+
+    ctx.putImageData(dst, 0, 0);
+    const dataUrl = out.toDataURL("image/png");
+
+    try {
+      const res = await fetch("/api/save-mask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          dataset: dataset.name,
+          filename: imageName,
+          maskData: dataUrl,
+        }),
+      });
+
+      if (res.ok) {
+        setDirty(false);
+        return true;
+      }
+    } catch {
+      // Fall through
+    }
+    return false;
+  }, [dataset.name, imageName]);
+
+  // ===================== LOAD MASK FROM FILE =====================
+  const loadMaskFile = useCallback(() => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = "image/png";
+    input.onchange = async (ev) => {
+      const file = (ev.target as HTMLInputElement).files?.[0];
+      if (!file) return;
+      const img = await loadImg(URL.createObjectURL(file));
+      const mc = maskCanvasRef.current;
+      if (!mc) return;
+      pushUndo();
+      const ctx = mc.getContext("2d")!;
+      ctx.clearRect(0, 0, mc.width, mc.height);
+      ctx.drawImage(img, 0, 0, mc.width, mc.height);
+      grayscaleToColored(ctx, mc.width, mc.height, MASK_COLOR);
+      setDirty(true);
+      requestRender();
+      autoSaveFnRef.current();
+    };
+    input.click();
+  }, [pushUndo, requestRender]);
+
+  // ===================== RESET MASK =====================
+  const resetMask = useCallback(async () => {
+    if (!confirm("Reset to original mask? Current changes will be lost."))
+      return;
+    const msk = await loadImg(
+      `/data/${dataset.name}/vessel/${imageName}.png`,
+    );
+    const mc = maskCanvasRef.current;
+    if (!mc) return;
+    pushUndo();
+    const ctx = mc.getContext("2d")!;
+    ctx.clearRect(0, 0, mc.width, mc.height);
+    ctx.drawImage(msk, 0, 0);
+    grayscaleToColored(ctx, mc.width, mc.height, MASK_COLOR);
+    setDirty(false);
+    requestRender();
+    clearAutoSave();
+  }, [dataset.name, imageName, pushUndo, requestRender, clearAutoSave]);
+
+  // ===================== CLEAN NOISE (remove small components) =====================
+  const cleanNoise = useCallback(
+    (minSize: number) => {
+      const mc = maskCanvasRef.current;
+      if (!mc) return;
+      pushUndo();
+
+      const ctx = mc.getContext("2d")!;
+      const data = ctx.getImageData(0, 0, mc.width, mc.height);
+      const w = mc.width,
+        h = mc.height,
+        n = w * h;
+
+      // Build binary mask from alpha channel
+      const mask = new Uint8Array(n);
+      for (let i = 0; i < n; i++) {
+        mask[i] = data.data[i * 4 + 3] > 128 ? 1 : 0;
+      }
+
+      // Connected component labeling (8-connected DFS)
+      const labels = new Int32Array(n).fill(-1);
+      const sizes: number[] = [];
+      let numLabels = 0;
+
+      for (let i = 0; i < n; i++) {
+        if (mask[i] === 0 || labels[i] !== -1) continue;
+
+        const label = numLabels++;
+        let size = 0;
+        const stack: number[] = [i];
+        labels[i] = label;
+
+        while (stack.length > 0) {
+          const cur = stack.pop()!;
+          size++;
+          const cx = cur % w,
+            cy = (cur / w) | 0;
+
+          for (let dy = -1; dy <= 1; dy++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              if (dx === 0 && dy === 0) continue;
+              const nx = cx + dx,
+                ny = cy + dy;
+              if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+              const ni = ny * w + nx;
+              if (mask[ni] === 1 && labels[ni] === -1) {
+                labels[ni] = label;
+                stack.push(ni);
+              }
+            }
+          }
+        }
+
+        sizes.push(size);
+      }
+
+      // Remove small components
+      let removed = 0;
+      for (let i = 0; i < n; i++) {
+        if (labels[i] >= 0 && sizes[labels[i]] < minSize) {
+          data.data[i * 4] = 0;
+          data.data[i * 4 + 1] = 0;
+          data.data[i * 4 + 2] = 0;
+          data.data[i * 4 + 3] = 0;
+          removed++;
+        }
+      }
+
+      ctx.putImageData(data, 0, 0);
+      setDirty(true);
+      requestRender();
+      autoSaveFnRef.current();
+
+      console.log(
+        `Cleaned ${removed} noise pixels (${sizes.filter((s) => s < minSize).length} components removed)`,
+      );
+    },
+    [pushUndo, requestRender],
+  );
+
+  // ===================== MOUSE HANDLERS =====================
+  const handlePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLCanvasElement>) => {
+      const canvas = canvasRef.current!;
+      canvas.setPointerCapture(e.pointerId);
+      const rect = canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+
+      // Right-click: temporarily switch to eraser
+      if (e.button === 2) {
+        e.preventDefault();
+        prevToolRef.current = toolRef.current;
+        toolRef.current = "eraser";
+        pushUndo();
+        isDrawingRef.current = true;
+        const p = screenToImage(x, y);
+        lastPosRef.current = p;
+        drawStroke(p.x, p.y, p.x, p.y);
+        setDirty(true);
+        requestRender();
+        return;
+      }
+
+      // Shift+drag: brightness/contrast adjustment
+      if (e.shiftKey && e.button === 0) {
+        isAdjustingRef.current = true;
+        adjustStartRef.current = {
+          x, y,
+          brightness: brightnessRef.current,
+          contrast: contrastRef.current,
+        };
+        setAdjustHud(true);
+        return;
+      }
+
+      // Pan: space held, pan tool, or middle click
+      if (spaceRef.current || toolRef.current === "pan" || e.button === 1) {
+        isPanningRef.current = true;
+        lastPosRef.current = { x, y };
+        return;
+      }
+
+      // Drawing
+      if (toolRef.current === "brush" || toolRef.current === "eraser") {
+        pushUndo();
+        isDrawingRef.current = true;
+        const p = screenToImage(x, y);
+        lastPosRef.current = p;
+        drawStroke(p.x, p.y, p.x, p.y);
+        setDirty(true);
+        requestRender();
+      }
+    },
+    [pushUndo, screenToImage, drawStroke, requestRender],
+  );
+
+  const handlePointerMove = useCallback(
+    (e: React.PointerEvent<HTMLCanvasElement>) => {
+      const rect = canvasRef.current!.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      mouseRef.current = { x, y };
+
+      const imgPos = screenToImage(x, y);
+      const ic = imgCanvasRef.current;
+      if (ic) {
+        const ix = Math.round(imgPos.x);
+        const iy = Math.round(imgPos.y);
+        if (ix >= 0 && ix < ic.width && iy >= 0 && iy < ic.height) {
+          setImageInfo(`(${ix}, ${iy}) | ${ic.width}x${ic.height}`);
+        }
+      }
+
+      if (isAdjustingRef.current) {
+        const dx = x - adjustStartRef.current.x;
+        const dy = y - adjustStartRef.current.y;
+        const newBr = Math.max(-80, Math.min(80, adjustStartRef.current.brightness + Math.round(dx * 0.5)));
+        const newCt = Math.max(-80, Math.min(80, adjustStartRef.current.contrast - Math.round(dy * 0.5)));
+        setBrightness(newBr);
+        setContrast(newCt);
+        requestRender();
+        return;
+      }
+
+      if (isPanningRef.current) {
+        panRef.current.x += x - lastPosRef.current.x;
+        panRef.current.y += y - lastPosRef.current.y;
+        lastPosRef.current = { x, y };
+        requestRender();
+        return;
+      }
+
+      if (isDrawingRef.current) {
+        const p = screenToImage(x, y);
+        drawStroke(lastPosRef.current.x, lastPosRef.current.y, p.x, p.y);
+        lastPosRef.current = p;
+        requestRender();
+        return;
+      }
+
+      requestRender();
+    },
+    [screenToImage, drawStroke, requestRender],
+  );
+
+  const handlePointerUp = useCallback(() => {
+    const wasDrawing = isDrawingRef.current;
+    isDrawingRef.current = false;
+    isPanningRef.current = false;
+
+    if (isAdjustingRef.current) {
+      isAdjustingRef.current = false;
+      setAdjustHud(false);
+    }
+
+    // Restore tool after right-click erase
+    if (prevToolRef.current !== null) {
+      toolRef.current = prevToolRef.current;
+      setTool(prevToolRef.current);
+      prevToolRef.current = null;
+    }
+
+    // Auto-save after each stroke
+    if (wasDrawing) {
+      autoSaveFnRef.current();
+    }
+  }, []);
+
+  const handlePointerLeave = useCallback(() => {
+    mouseRef.current = { x: -1000, y: -1000 };
+    setImageInfo("");
+    requestRender();
+  }, [requestRender]);
+
+  // ===================== WHEEL (zoom) =====================
+  const handleWheel = useCallback(
+    (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = canvasRef.current!.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+
+      // Alt + scroll = brush size
+      if (e.altKey) {
+        setBrushSize((p) =>
+          Math.max(1, Math.min(100, p + (e.deltaY > 0 ? -1 : 1))),
+        );
+        requestRender();
+        return;
+      }
+
+      const factor = e.deltaY > 0 ? 0.9 : 1.1;
+      const oldZ = zoomRef.current;
+      const newZ = Math.max(0.05, Math.min(30, oldZ * factor));
+
+      panRef.current.x = mx - (mx - panRef.current.x) * (newZ / oldZ);
+      panRef.current.y = my - (my - panRef.current.y) * (newZ / oldZ);
+      zoomRef.current = newZ;
+      setZoomDisplay(Math.round(newZ * 100));
+      requestRender();
+    },
+    [requestRender],
+  );
+
+  // Attach wheel with passive: false
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    canvas.addEventListener("wheel", handleWheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", handleWheel);
+  }, [handleWheel]);
+
+  // ===================== LOAD IMAGE =====================
+  useEffect(() => {
+    let cancelled = false;
+
+    async function load() {
+      setLoading(true);
+
+      const dsName = datasets[datasetIdx].name;
+      const imgName = datasets[datasetIdx].files[imageIdx];
+
+      const imgPath = `/data/${dsName}/image/${imgName}.png`;
+      const mskPath = `/data/${dsName}/vessel/${imgName}.png`;
+
+      const [img, msk] = await Promise.all([
+        loadImg(imgPath),
+        loadImg(mskPath),
+      ]);
+
+      if (cancelled) return;
+
+      if (!imgCanvasRef.current)
+        imgCanvasRef.current = document.createElement("canvas");
+      if (!maskCanvasRef.current)
+        maskCanvasRef.current = document.createElement("canvas");
+
+      const ic = imgCanvasRef.current;
+      const mc = maskCanvasRef.current;
+
+      ic.width = img.width;
+      ic.height = img.height;
+      mc.width = img.width;
+      mc.height = img.height;
+
+      ic.getContext("2d")!.drawImage(img, 0, 0);
+
+      const mctx = mc.getContext("2d")!;
+      mctx.clearRect(0, 0, mc.width, mc.height);
+
+      // Try loading auto-saved mask from localStorage
+      let loaded = false;
+      try {
+        const saved = localStorage.getItem(lsKey(dsName, imgName));
+        if (saved) {
+          const savedImg = await loadImg(saved);
+          if (!cancelled) {
+            mctx.drawImage(savedImg, 0, 0);
+            loaded = true;
+            setAutoSaved(true);
+          }
+        }
+      } catch {
+        // localStorage unavailable or corrupt data
+      }
+
+      // Fall back to original mask
+      if (!loaded) {
+        mctx.drawImage(msk, 0, 0);
+        grayscaleToColored(mctx, mc.width, mc.height, MASK_COLOR);
+        setAutoSaved(false);
+      }
+
+      undoStackRef.current = [];
+      redoStackRef.current = [];
+      setUndoCount(0);
+      setRedoCount(0);
+      setDirty(false);
+      setLoading(false);
+
+      requestAnimationFrame(() => {
+        if (!cancelled) fitToView();
+      });
+    }
+
+    load();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [datasetIdx, imageIdx]);
+
+  // ===================== CANVAS RESIZE =====================
+  useEffect(() => {
+    const onResize = () => {
+      const canvas = canvasRef.current;
+      const container = containerRef.current;
+      if (!canvas || !container) return;
+      canvas.width = container.clientWidth;
+      canvas.height = container.clientHeight;
+      requestRender();
+    };
+    onResize();
+    window.addEventListener("resize", onResize);
+    const ro = new ResizeObserver(onResize);
+    if (containerRef.current) ro.observe(containerRef.current);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      ro.disconnect();
+    };
+  }, [requestRender]);
+
+  // ===================== KEYBOARD =====================
+  useEffect(() => {
+    const down = (e: KeyboardEvent) => {
+      if ((e.target as HTMLElement).tagName === "INPUT") return;
+
+      if (e.key === " ") {
+        e.preventDefault();
+        spaceRef.current = true;
+        setSpaceHeld(true);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === "z") {
+        e.preventDefault();
+        e.shiftKey ? redo() : undo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === "y") {
+        e.preventDefault();
+        redo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === "s") {
+        e.preventDefault();
+        saveMaskFnRef.current();
+        return;
+      }
+
+      switch (e.key) {
+        case "b":
+          setTool("brush");
+          break;
+        case "e":
+          setTool("eraser");
+          break;
+        case "h":
+          setTool("pan");
+          break;
+        case "v":
+          setShowMask((p) => !p);
+          break;
+        case "[":
+          setBrushSize((p) => Math.max(1, p - 1));
+          break;
+        case "]":
+          setBrushSize((p) => Math.min(100, p + 1));
+          break;
+        case "f":
+          fitToView();
+          break;
+        case "ArrowRight":
+          if (imageIdx < datasets[datasetIdx].files.length - 1) {
+            if (dirtyRef.current && !confirm("Unsaved changes. Continue?"))
+              return;
+            setImageIdx((i) => i + 1);
+          }
+          break;
+        case "ArrowLeft":
+          if (imageIdx > 0) {
+            if (dirtyRef.current && !confirm("Unsaved changes. Continue?"))
+              return;
+            setImageIdx((i) => i - 1);
+          }
+          break;
+      }
+    };
+
+    const up = (e: KeyboardEvent) => {
+      if (e.key === " ") {
+        spaceRef.current = false;
+        setSpaceHeld(false);
+      }
+    };
+
+    window.addEventListener("keydown", down);
+    window.addEventListener("keyup", up);
+    return () => {
+      window.removeEventListener("keydown", down);
+      window.removeEventListener("keyup", up);
+    };
+  }, [undo, redo, fitToView, imageIdx, datasetIdx, datasets]);
+
+  // Re-render on display state changes
+  useEffect(() => {
+    requestRender();
+  }, [showMask, maskOpacity, brushSize, tool, brightness, contrast, requestRender]);
+
+  // ===================== CURSOR STYLE =====================
+  const cursorStyle =
+    spaceHeld || tool === "pan"
+      ? isPanningRef.current
+        ? "grabbing"
+        : "grab"
+      : "none";
+
+  // ===================== NAVIGATION HELPERS =====================
+  const confirmAndNav = (cb: () => void) => {
+    if (dirtyRef.current && !confirm("Unsaved changes. Continue?")) return;
+    cb();
+  };
+
+  // ===================== JSX =====================
+  return (
+    <div className="h-screen flex flex-col bg-gray-900 text-gray-100 select-none font-mono text-sm">
+      {/* Toolbar Row 1 */}
+      <div className="flex flex-wrap items-center gap-2 px-3 py-1.5 bg-gray-800 border-b border-gray-700">
+        {/* Dataset */}
+        <select
+          value={datasetIdx}
+          onChange={(e) =>
+            confirmAndNav(() => {
+              setDatasetIdx(Number(e.target.value));
+              setImageIdx(0);
+            })
+          }
+          className="bg-gray-700 text-gray-100 px-2 py-1 rounded text-xs border border-gray-600 focus:outline-none focus:border-blue-500"
+        >
+          {datasets.map((d, i) => (
+            <option key={d.name} value={i}>
+              {d.name}
+            </option>
+          ))}
+        </select>
+
+        {/* Navigation */}
+        <div className="flex items-center gap-0.5">
+          <button
+            onClick={() =>
+              confirmAndNav(() => setImageIdx((i) => Math.max(0, i - 1)))
+            }
+            disabled={imageIdx === 0}
+            className="px-2 py-1 bg-gray-700 rounded-l border border-gray-600 disabled:opacity-30 hover:bg-gray-600 transition-colors"
+          >
+            ◀
+          </button>
+          <span className="px-3 py-1 bg-gray-700 border-y border-gray-600 tabular-nums">
+            {imageIdx + 1} / {dataset.files.length}
+          </span>
+          <button
+            onClick={() =>
+              confirmAndNav(() =>
+                setImageIdx((i) =>
+                  Math.min(dataset.files.length - 1, i + 1),
+                ),
+              )
+            }
+            disabled={imageIdx === dataset.files.length - 1}
+            className="px-2 py-1 bg-gray-700 rounded-r border border-gray-600 disabled:opacity-30 hover:bg-gray-600 transition-colors"
+          >
+            ▶
+          </button>
+        </div>
+
+        <span
+          className="text-gray-400 text-xs truncate max-w-[180px]"
+          title={imageName}
+        >
+          {imageName}
+        </span>
+
+        <div className="w-px h-5 bg-gray-600 mx-1" />
+
+        {/* Tools */}
+        {(["brush", "eraser", "pan"] as Tool[]).map((t) => (
+          <button
+            key={t}
+            onClick={() => setTool(t)}
+            className={`px-2.5 py-1 rounded transition-colors ${
+              tool === t
+                ? "bg-blue-600 text-white"
+                : "bg-gray-700 border border-gray-600 hover:bg-gray-600"
+            }`}
+            title={`${t === "brush" ? "B" : t === "eraser" ? "E" : "H"}`}
+          >
+            {t === "brush"
+              ? "Brush (B)"
+              : t === "eraser"
+                ? "Eraser (E)"
+                : "Pan (H)"}
+          </button>
+        ))}
+
+        <div className="w-px h-5 bg-gray-600 mx-1" />
+
+        {/* Brush Size */}
+        <label className="flex items-center gap-1.5">
+          <span className="text-gray-400">Size:</span>
+          <input
+            type="range"
+            min={1}
+            max={50}
+            value={brushSize}
+            onChange={(e) => setBrushSize(Number(e.target.value))}
+            className="w-20"
+          />
+          <span className="w-6 tabular-nums text-right">{brushSize}</span>
+        </label>
+
+        {/* Opacity */}
+        <label className="flex items-center gap-1.5">
+          <span className="text-gray-400">Opacity:</span>
+          <input
+            type="range"
+            min={5}
+            max={100}
+            value={Math.round(maskOpacity * 100)}
+            onChange={(e) => setMaskOpacity(Number(e.target.value) / 100)}
+            className="w-20"
+          />
+          <span className="w-8 tabular-nums text-right">
+            {Math.round(maskOpacity * 100)}%
+          </span>
+        </label>
+
+        <button
+          onClick={() => setShowMask((p) => !p)}
+          className={`px-2 py-1 rounded transition-colors ${
+            showMask
+              ? "bg-blue-600 text-white"
+              : "bg-gray-700 border border-gray-600"
+          }`}
+          title="V to toggle"
+        >
+          {showMask ? "Mask ON" : "Mask OFF"}
+        </button>
+
+        <div className="w-px h-5 bg-gray-600 mx-1" />
+
+        {/* Brightness */}
+        <label className="flex items-center gap-1.5">
+          <span className="text-gray-400">Bright:</span>
+          <input
+            type="range"
+            min={-80}
+            max={80}
+            value={brightness}
+            onChange={(e) => setBrightness(Number(e.target.value))}
+            className="w-16"
+          />
+          <span className="w-8 tabular-nums text-right">{brightness}</span>
+        </label>
+
+        {/* Contrast */}
+        <label className="flex items-center gap-1.5">
+          <span className="text-gray-400">Contrast:</span>
+          <input
+            type="range"
+            min={-80}
+            max={80}
+            value={contrast}
+            onChange={(e) => setContrast(Number(e.target.value))}
+            className="w-16"
+          />
+          <span className="w-8 tabular-nums text-right">{contrast}</span>
+        </label>
+
+        {(brightness !== 0 || contrast !== 0) && (
+          <button
+            onClick={() => {
+              setBrightness(0);
+              setContrast(0);
+            }}
+            className="px-1.5 py-0.5 bg-gray-700 rounded border border-gray-600 hover:bg-gray-600 transition-colors text-xs"
+          >
+            Reset
+          </button>
+        )}
+      </div>
+
+      {/* Toolbar Row 2 */}
+      <div className="flex flex-wrap items-center gap-2 px-3 py-1 bg-gray-800/80 border-b border-gray-700">
+        <button
+          onClick={undo}
+          disabled={undoCount === 0}
+          className="px-2 py-0.5 bg-gray-700 rounded border border-gray-600 disabled:opacity-30 hover:bg-gray-600 transition-colors"
+        >
+          Undo
+        </button>
+        <button
+          onClick={redo}
+          disabled={redoCount === 0}
+          className="px-2 py-0.5 bg-gray-700 rounded border border-gray-600 disabled:opacity-30 hover:bg-gray-600 transition-colors"
+        >
+          Redo
+        </button>
+
+        <div className="w-px h-5 bg-gray-600 mx-1" />
+
+        <button
+          onClick={async () => {
+            const saved = await saveToServer();
+            if (!saved) saveMask();
+          }}
+          className="px-2.5 py-0.5 bg-green-700 rounded border border-green-600 hover:bg-green-600 transition-colors"
+          title="Ctrl+S"
+        >
+          Save Mask
+        </button>
+        <button
+          onClick={saveMask}
+          className="px-2 py-0.5 bg-gray-700 rounded border border-gray-600 hover:bg-gray-600 transition-colors"
+        >
+          Download
+        </button>
+        <button
+          onClick={loadMaskFile}
+          className="px-2 py-0.5 bg-gray-700 rounded border border-gray-600 hover:bg-gray-600 transition-colors"
+        >
+          Load File
+        </button>
+        <button
+          onClick={resetMask}
+          className="px-2 py-0.5 bg-gray-700 rounded border border-gray-600 hover:bg-gray-600 transition-colors"
+        >
+          Reset
+        </button>
+
+        <div className="w-px h-5 bg-gray-600 mx-1" />
+
+        <button
+          onClick={fitToView}
+          className="px-2 py-0.5 bg-gray-700 rounded border border-gray-600 hover:bg-gray-600 transition-colors"
+          title="F"
+        >
+          Fit
+        </button>
+        <span className="tabular-nums text-gray-400">
+          Zoom: {zoomDisplay}%
+        </span>
+
+        <div className="w-px h-5 bg-gray-600 mx-1" />
+
+        {/* Clean Noise */}
+        <button
+          onClick={() => cleanNoise(noiseSize)}
+          className="px-2 py-0.5 bg-orange-700 rounded border border-orange-600 hover:bg-orange-600 transition-colors"
+          title="Remove small isolated mask regions"
+        >
+          Clean Noise
+        </button>
+        <label className="flex items-center gap-1">
+          <span className="text-gray-400 text-xs">min:</span>
+          <input
+            type="range"
+            min={5}
+            max={500}
+            value={noiseSize}
+            onChange={(e) => setNoiseSize(Number(e.target.value))}
+            className="w-14"
+          />
+          <span className="w-8 tabular-nums text-xs text-right">
+            {noiseSize}px
+          </span>
+        </label>
+
+        {dirty && (
+          <span className="text-yellow-400 ml-1 animate-pulse">
+            * Unsaved
+          </span>
+        )}
+
+        {autoSaved && (
+          <span className="text-green-400/70 ml-1 text-xs">
+            Auto-saved
+          </span>
+        )}
+
+        <div className="flex-1" />
+
+        <span className="text-gray-500 text-xs hidden lg:block">
+          B:Brush E:Eraser H:Pan Space:Pan V:Toggle []:Size F:Fit
+          Ctrl+Z:Undo Ctrl+Y:Redo Shift+Drag:Bright/Contrast RClick:Erase
+        </span>
+      </div>
+
+      {/* Canvas Area */}
+      <div ref={containerRef} className="flex-1 relative overflow-hidden">
+        {loading && (
+          <div className="absolute inset-0 flex items-center justify-center bg-gray-900/80 z-10">
+            <div className="flex items-center gap-3 text-lg text-gray-300">
+              <div className="w-5 h-5 border-2 border-blue-400 border-t-transparent rounded-full animate-spin" />
+              Loading...
+            </div>
+          </div>
+        )}
+        <canvas
+          ref={canvasRef}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerLeave={handlePointerLeave}
+          onContextMenu={(e) => e.preventDefault()}
+          style={{ cursor: isAdjustingRef.current ? "crosshair" : cursorStyle }}
+          className="block w-full h-full touch-none"
+        />
+        {adjustHud && (
+          <div className="absolute top-4 left-1/2 -translate-x-1/2 bg-black/75 text-white px-4 py-2 rounded-lg text-sm font-mono pointer-events-none z-20 flex gap-6">
+            <span>Brightness: <span className="tabular-nums font-bold">{brightness}</span></span>
+            <span>Contrast: <span className="tabular-nums font-bold">{contrast}</span></span>
+            <span className="text-gray-400 text-xs self-center">Shift+Drag: ← → Bright | ↑ ↓ Contrast</span>
+          </div>
+        )}
+      </div>
+
+      {/* Status Bar */}
+      <div className="flex items-center gap-4 px-3 py-1 bg-gray-800 border-t border-gray-700 text-xs text-gray-400">
+        <span>{imageInfo || "Move cursor over image"}</span>
+        <div className="flex-1" />
+        <span>
+          Dataset: {dataset.name} | Image {imageIdx + 1}/
+          {dataset.files.length}
+        </span>
+      </div>
+    </div>
+  );
+}
