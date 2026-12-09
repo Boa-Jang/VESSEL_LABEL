@@ -20,6 +20,39 @@ type MaskMode = "fill" | "contour";
 
 const MAX_UNDO = 30;
 const IMG_EXT = /\.(png|jpe?g|tiff?|bmp|webp)$/i;
+const IDB_NAME = "vessel-seg";
+const IDB_STORE = "handles";
+const IDB_KEY = "rootDir";
+
+/** Persist a FileSystemDirectoryHandle in IndexedDB */
+function idbSaveHandle(handle: FileSystemDirectoryHandle): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => { req.result.createObjectStore(IDB_STORE); };
+    req.onsuccess = () => {
+      const tx = req.result.transaction(IDB_STORE, "readwrite");
+      tx.objectStore(IDB_STORE).put(handle, IDB_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+/** Restore a FileSystemDirectoryHandle from IndexedDB */
+function idbLoadHandle(): Promise<FileSystemDirectoryHandle | null> {
+  return new Promise((resolve) => {
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => { req.result.createObjectStore(IDB_STORE); };
+    req.onsuccess = () => {
+      const tx = req.result.transaction(IDB_STORE, "readonly");
+      const get = tx.objectStore(IDB_STORE).get(IDB_KEY);
+      get.onsuccess = () => resolve(get.result || null);
+      get.onerror = () => resolve(null);
+    };
+    req.onerror = () => resolve(null);
+  });
+}
 
 const MASK_COLORS: { name: string; rgb: [number, number, number]; hex: string }[] = [
   { name: "Red",    rgb: [255, 60, 60],   hex: "#ff3c3c" },
@@ -162,7 +195,8 @@ export default function LabelingTool({
   const [datasetIdx, setDatasetIdx] = useState(0);
   const [imageIdx, setImageIdx] = useState(0);
   const [tool, setTool] = useState<Tool>("brush");
-  const [brushSize, setBrushSize] = useState(3);
+  const [brushSize, setBrushSize] = useState(1);
+  const [eraserSize, setEraserSize] = useState(10);
   const [maskOpacity, setMaskOpacity] = useState(0.3);
   const [showMask, setShowMask] = useState(true);
   const [loading, setLoading] = useState(true);
@@ -215,7 +249,8 @@ export default function LabelingTool({
 
   // State mirrors for canvas render (avoid stale closures)
   const toolRef = useRef<Tool>("brush");
-  const brushSizeRef = useRef(3);
+  const brushSizeRef = useRef(1);
+  const eraserSizeRef = useRef(10);
   const showMaskRef = useRef(true);
   const maskOpacityRef = useRef(0.3);
   const dirtyRef = useRef(false);
@@ -243,6 +278,7 @@ export default function LabelingTool({
   // ===================== SYNC STATE → REFS =====================
   useEffect(() => { toolRef.current = tool; }, [tool]);
   useEffect(() => { brushSizeRef.current = brushSize; }, [brushSize]);
+  useEffect(() => { eraserSizeRef.current = eraserSize; }, [eraserSize]);
   useEffect(() => { showMaskRef.current = showMask; }, [showMask]);
   useEffect(() => { maskOpacityRef.current = maskOpacity; }, [maskOpacity]);
   useEffect(() => { dirtyRef.current = dirty; }, [dirty]);
@@ -350,7 +386,8 @@ export default function LabelingTool({
     if (mx >= 0 && my >= 0 && !isPanningRef.current) {
       const activeTool = spaceRef.current ? "pan" : toolRef.current;
       if (activeTool !== "pan") {
-        const realR = (brushSizeRef.current / 2) * z;
+        const cursorSize = activeTool === "eraser" ? eraserSizeRef.current : brushSizeRef.current;
+        const realR = (cursorSize / 2) * z;
         const displayR = Math.max(3, realR);
 
         ctx.beginPath();
@@ -394,8 +431,8 @@ export default function LabelingTool({
       const maskCanvas = maskCanvasRef.current;
       if (!maskCanvas) return;
       const ctx = maskCanvas.getContext("2d")!;
-      const size = brushSizeRef.current;
       const currentTool = toolRef.current;
+      const size = currentTool === "eraser" ? eraserSizeRef.current : brushSizeRef.current;
 
       if (currentTool === "eraser") {
         ctx.globalCompositeOperation = "destination-out";
@@ -607,6 +644,8 @@ export default function LabelingTool({
       setDatasets(scanned);
       setDatasetIdx(0);
       setImageIdx(0);
+      // Persist handle to IndexedDB for page refresh
+      idbSaveHandle(dirHandle).catch(() => {});
     } catch (e) {
       if ((e as DOMException).name !== "AbortError") {
         console.error("Folder open failed:", e);
@@ -624,6 +663,31 @@ export default function LabelingTool({
     setDatasetIdx(0);
     setImageIdx(0);
   }, [initialDatasets]);
+
+  // Restore folder handle from IndexedDB on mount
+  useEffect(() => {
+    (async () => {
+      try {
+        const handle = await idbLoadHandle();
+        if (!handle) return;
+        // Request permission (browser will prompt if needed)
+        const perm = await (handle as unknown as { queryPermission(d: object): Promise<string> }).queryPermission({ mode: "readwrite" });
+        if (perm === "granted" || (await (handle as unknown as { requestPermission(d: object): Promise<string> }).requestPermission({ mode: "readwrite" })) === "granted") {
+          const scanned = await scanDirHandle(handle);
+          if (scanned.length > 0) {
+            rootDirRef.current = handle;
+            setRootDirName(handle.name);
+            setDatasets(scanned);
+            setDatasetIdx(0);
+            setImageIdx(0);
+          }
+        }
+      } catch (e) {
+        console.warn("[idb] Failed to restore folder handle:", e);
+      }
+    })();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // ===================== LOAD MASK FROM FILE =====================
   const loadMaskFile = useCallback(() => {
@@ -899,7 +963,12 @@ export default function LabelingTool({
       const my = e.clientY - rect.top;
 
       if (e.altKey) {
-        setBrushSize((p) => Math.max(1, Math.min(100, p + (e.deltaY > 0 ? -1 : 1))));
+        const delta = e.deltaY > 0 ? -1 : 1;
+        if (toolRef.current === "eraser") {
+          setEraserSize((p) => Math.max(1, Math.min(100, p + delta)));
+        } else {
+          setBrushSize((p) => Math.max(1, Math.min(100, p + delta)));
+        }
         requestRender();
         return;
       }
@@ -1093,14 +1162,25 @@ export default function LabelingTool({
         saveMaskFnRef.current();
         return;
       }
+      if ((e.ctrlKey || e.metaKey) && e.key === "m") {
+        e.preventDefault();
+        setShowMask((p) => !p);
+        return;
+      }
 
       switch (e.key) {
         case "b": setTool("brush"); break;
         case "e": setTool("eraser"); break;
         case "h": setTool("pan"); break;
         case "v": setShowMask((p) => !p); break;
-        case "[": setBrushSize((p) => Math.max(1, p - 1)); break;
-        case "]": setBrushSize((p) => Math.min(100, p + 1)); break;
+        case "[":
+          if (toolRef.current === "eraser") setEraserSize((p) => Math.max(1, p - 1));
+          else setBrushSize((p) => Math.max(1, p - 1));
+          break;
+        case "]":
+          if (toolRef.current === "eraser") setEraserSize((p) => Math.min(100, p + 1));
+          else setBrushSize((p) => Math.min(100, p + 1));
+          break;
         case "f": fitToView(); break;
         case "ArrowRight":
           if (imageIdx < datasets[datasetIdx].files.length - 1) {
@@ -1134,7 +1214,7 @@ export default function LabelingTool({
 
   useEffect(() => {
     requestRender();
-  }, [showMask, maskOpacity, brushSize, tool, brightness, contrast, maskColorIdx, maskMode, requestRender]);
+  }, [showMask, maskOpacity, brushSize, eraserSize, tool, brightness, contrast, maskColorIdx, maskMode, requestRender]);
 
   // ===================== CURSOR STYLE =====================
   const cursorStyle =
@@ -1252,10 +1332,18 @@ export default function LabelingTool({
 
         {/* Brush Size */}
         <label className="flex items-center gap-1.5">
-          <span className="text-gray-400">Size:</span>
+          <span className={`text-xs ${tool === "brush" ? "text-green-400" : "text-gray-400"}`}>Brush:</span>
           <input type="range" min={1} max={50} value={brushSize}
-            onChange={(e) => setBrushSize(Number(e.target.value))} className="w-20" />
+            onChange={(e) => setBrushSize(Number(e.target.value))} className="w-16" />
           <span className="w-6 tabular-nums text-right">{brushSize}</span>
+        </label>
+
+        {/* Eraser Size */}
+        <label className="flex items-center gap-1.5">
+          <span className={`text-xs ${tool === "eraser" ? "text-red-400" : "text-gray-400"}`}>Eraser:</span>
+          <input type="range" min={1} max={50} value={eraserSize}
+            onChange={(e) => setEraserSize(Number(e.target.value))} className="w-16" />
+          <span className="w-6 tabular-nums text-right">{eraserSize}</span>
         </label>
 
         {/* Opacity */}
@@ -1417,7 +1505,7 @@ export default function LabelingTool({
 
         <span className="text-gray-500 text-xs hidden lg:block">
           B:Brush E:Eraser H:Pan Space:Pan V:Toggle []:Size F:Fit
-          Ctrl+Z:Undo Ctrl+Y:Redo Shift+Drag:Bright/Contrast RClick:Erase
+          Ctrl+Z:Undo Ctrl+Y:Redo Ctrl+M:Mask Shift+Drag:Bright/Contrast RClick:Erase
         </span>
       </div>
 
