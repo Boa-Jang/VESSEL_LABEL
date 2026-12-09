@@ -7,20 +7,26 @@ export default function Home() {
 
   const datasets = fs
     .readdirSync(dataDir)
-    .filter((d) => {
-      const p = path.join(dataDir, d, "image");
-      return fs.existsSync(p) && fs.statSync(p).isDirectory();
-    })
-    .map((name) => {
-      const imageDir = path.join(dataDir, name, "image");
-      const files = fs
-        .readdirSync(imageDir)
-        .filter((f) => f.endsWith(".png"))
-        .sort()
-        .map((f) => f.replace(".png", ""));
-      return { name, files };
-    })
-    .filter((d) => d.files.length > 0);
+    .filter((d) => fs.statSync(path.join(dataDir, d)).isDirectory())
+    .flatMap((name) => {
+      const dirPath = path.join(dataDir, name);
+      // Direct: name/image/
+      const directImg = path.join(dirPath, "image");
+      if (fs.existsSync(directImg) && fs.statSync(directImg).isDirectory()) {
+        const files = fs.readdirSync(directImg).filter((f) => f.endsWith(".png")).sort().map((f) => f.replace(".png", ""));
+        if (files.length > 0) return [{ name, subPath: [] as string[], files }];
+      }
+      // One level deeper: name/xxx/image/
+      const results: { name: string; subPath: string[]; files: string[] }[] = [];
+      for (const sub of fs.readdirSync(dirPath)) {
+        const subImg = path.join(dirPath, sub, "image");
+        if (fs.existsSync(subImg) && fs.statSync(subImg).isDirectory()) {
+          const files = fs.readdirSync(subImg).filter((f) => f.endsWith(".png")).sort().map((f) => f.replace(".png", ""));
+          if (files.length > 0) results.push({ name, subPath: [sub], files });
+        }
+      }
+      return results;
+    });
 
   return <LabelingTool datasets={datasets} />;
 }

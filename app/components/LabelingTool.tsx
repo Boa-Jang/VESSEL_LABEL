@@ -11,6 +11,8 @@ declare global {
 
 interface Dataset {
   name: string;
+  /** Sub-path segments between dataset dir and image/vessel dirs (e.g. ["test"]) */
+  subPath: string[];
   files: string[];
 }
 
@@ -149,23 +151,42 @@ async function scanDirHandle(
   rootHandle: FileSystemDirectoryHandle,
 ): Promise<Dataset[]> {
   const datasets: Dataset[] = [];
+
+  /** Try to find image/ dir directly or under a single sub-directory (e.g. test/) */
+  async function tryFindImageDir(
+    dirH: FileSystemDirectoryHandle,
+  ): Promise<{ imgDir: FileSystemDirectoryHandle; subPath: string[] } | null> {
+    // Direct: dataset/image/
+    try {
+      const imgDir = await dirH.getDirectoryHandle("image");
+      return { imgDir, subPath: [] };
+    } catch { /* not found */ }
+    // One level deeper: dataset/xxx/image/
+    for await (const [subName, subHandle] of dirH.entries()) {
+      if (subHandle.kind !== "directory") continue;
+      try {
+        const subDir = subHandle as FileSystemDirectoryHandle;
+        const imgDir = await subDir.getDirectoryHandle("image");
+        return { imgDir, subPath: [subName] };
+      } catch { /* not found */ }
+    }
+    return null;
+  }
+
   for await (const [name, handle] of rootHandle.entries()) {
     if (handle.kind !== "directory") continue;
     const dirH = handle as FileSystemDirectoryHandle;
-    try {
-      const imgDir = await dirH.getDirectoryHandle("image");
-      const files: string[] = [];
-      for await (const [fname] of imgDir.entries()) {
-        if (IMG_EXT.test(fname)) {
-          files.push(fname.replace(/\.[^.]+$/, ""));
-        }
+    const result = await tryFindImageDir(dirH);
+    if (!result) continue;
+    const files: string[] = [];
+    for await (const [fname] of result.imgDir.entries()) {
+      if (IMG_EXT.test(fname)) {
+        files.push(fname.replace(/\.[^.]+$/, ""));
       }
-      files.sort();
-      if (files.length > 0) {
-        datasets.push({ name, files });
-      }
-    } catch {
-      // No image/ subfolder — skip
+    }
+    files.sort();
+    if (files.length > 0) {
+      datasets.push({ name, subPath: result.subPath, files });
     }
   }
   datasets.sort((a, b) => a.name.localeCompare(b.name));
@@ -589,9 +610,10 @@ export default function LabelingTool({
     // Try File System Access API first (browser-side save)
     const rootDir = rootDirRef.current;
     if (rootDir) {
+      const sub = dataset.subPath ?? [];
       ok = await writeFileToDirHandle(
         rootDir,
-        [dataset.name, "vessel"],
+        [dataset.name, ...sub, "vessel"],
         imageName + ".png",
         dataUrl,
       );
@@ -1012,29 +1034,33 @@ export default function LabelingTool({
 
       if (rootDir) {
         // Browser File System Access API
+        const sub = dataset.subPath ?? [];
         try {
-          const dsDir = await rootDir.getDirectoryHandle(dsName);
+          let dsDir: FileSystemDirectoryHandle = await rootDir.getDirectoryHandle(dsName);
+          for (const s of sub) dsDir = await dsDir.getDirectoryHandle(s);
           const imgDir = await dsDir.getDirectoryHandle("image");
           const imgFname = await findFileWithStem(imgDir, imgName);
           if (imgFname) {
-            imgUrl = await readFileAsURL(rootDir, dsName, "image", imgFname);
+            imgUrl = await readFileAsURL(rootDir, dsName, ...sub, "image", imgFname);
             revokeImg = true;
           }
         } catch { /* missing dir */ }
 
         try {
-          const dsDir = await rootDir.getDirectoryHandle(dsName);
+          let dsDir: FileSystemDirectoryHandle = await rootDir.getDirectoryHandle(dsName);
+          for (const s of sub) dsDir = await dsDir.getDirectoryHandle(s);
           const vesselDir = await dsDir.getDirectoryHandle("vessel");
           const mskFname = await findFileWithStem(vesselDir, imgName);
           if (mskFname) {
-            mskUrl = await readFileAsURL(rootDir, dsName, "vessel", mskFname);
+            mskUrl = await readFileAsURL(rootDir, dsName, ...sub, "vessel", mskFname);
             revokeMsk = true;
           }
         } catch { /* no vessel dir or file */ }
       } else {
         // Default: static public/data/
-        imgUrl = `/data/${dsName}/image/${imgName}.png`;
-        mskUrl = `/data/${dsName}/vessel/${imgName}.png`;
+        const subJoin = (dataset.subPath ?? []).map(s => `/${s}`).join("");
+        imgUrl = `/data/${dsName}${subJoin}/image/${imgName}.png`;
+        mskUrl = `/data/${dsName}${subJoin}/vessel/${imgName}.png`;
       }
 
       if (!imgUrl) {
