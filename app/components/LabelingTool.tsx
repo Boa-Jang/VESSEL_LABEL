@@ -16,10 +16,18 @@ interface Dataset {
 
 type Tool = "brush" | "eraser" | "pan";
 type SaveStatus = "idle" | "saving" | "saved" | "error";
+type MaskMode = "fill" | "contour";
 
 const MAX_UNDO = 30;
-const MASK_COLOR: [number, number, number] = [255, 255, 255]; // White overlay
 const IMG_EXT = /\.(png|jpe?g|tiff?|bmp|webp)$/i;
+
+const MASK_COLORS: { name: string; rgb: [number, number, number]; hex: string }[] = [
+  { name: "Red",    rgb: [255, 60, 60],   hex: "#ff3c3c" },
+  { name: "Green",  rgb: [60, 255, 60],   hex: "#3cff3c" },
+  { name: "Cyan",   rgb: [0, 220, 255],   hex: "#00dcff" },
+  { name: "Yellow", rgb: [255, 255, 0],    hex: "#ffff00" },
+  { name: "White",  rgb: [255, 255, 255],  hex: "#ffffff" },
+];
 
 function loadImg(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -170,6 +178,12 @@ export default function LabelingTool({
   const [noiseSize, setNoiseSize] = useState(50);
   const [adjustHud, setAdjustHud] = useState(false);
 
+  // Mask display
+  const [maskColorIdx, setMaskColorIdx] = useState(0); // Red default
+  const [maskMode, setMaskMode] = useState<MaskMode>("fill");
+  const maskColorRef = useRef(MASK_COLORS[0].rgb);
+  const maskModeRef = useRef<MaskMode>("fill");
+
   // Folder handle (File System Access API)
   const [rootDirName, setRootDirName] = useState<string | null>(null);
   const [folderLoading, setFolderLoading] = useState(false);
@@ -234,6 +248,8 @@ export default function LabelingTool({
   useEffect(() => { dirtyRef.current = dirty; }, [dirty]);
   useEffect(() => { brightnessRef.current = brightness; }, [brightness]);
   useEffect(() => { contrastRef.current = contrast; }, [contrast]);
+  useEffect(() => { maskColorRef.current = MASK_COLORS[maskColorIdx].rgb; }, [maskColorIdx]);
+  useEffect(() => { maskModeRef.current = maskMode; }, [maskMode]);
 
   // ===================== RENDER =====================
   const render = useCallback(() => {
@@ -267,7 +283,58 @@ export default function LabelingTool({
     // Mask overlay
     if (showMaskRef.current) {
       ctx.globalAlpha = maskOpacityRef.current;
-      ctx.drawImage(maskCanvas, 0, 0);
+      if (maskModeRef.current === "contour") {
+        // Draw contour: extract edges from mask alpha channel
+        const mw = maskCanvas.width, mh = maskCanvas.height;
+        const mData = maskCanvas.getContext("2d")!.getImageData(0, 0, mw, mh).data;
+        const contourCanvas = document.createElement("canvas");
+        contourCanvas.width = mw;
+        contourCanvas.height = mh;
+        const cc = contourCanvas.getContext("2d")!;
+        const out = cc.createImageData(mw, mh);
+        const od = out.data;
+        const [cr, cg, cb] = maskColorRef.current;
+        for (let y = 0; y < mh; y++) {
+          for (let x = 0; x < mw; x++) {
+            const i = (y * mw + x) * 4;
+            const a = mData[i + 3] > 128;
+            if (!a) continue;
+            // Check if any neighbor is background → edge pixel
+            let edge = false;
+            for (let dy = -1; dy <= 1 && !edge; dy++) {
+              for (let dx = -1; dx <= 1 && !edge; dx++) {
+                if (dx === 0 && dy === 0) continue;
+                const nx = x + dx, ny = y + dy;
+                if (nx < 0 || nx >= mw || ny < 0 || ny >= mh) { edge = true; break; }
+                if (mData[(ny * mw + nx) * 4 + 3] <= 128) edge = true;
+              }
+            }
+            if (edge) {
+              od[i] = cr; od[i + 1] = cg; od[i + 2] = cb; od[i + 3] = 255;
+            }
+          }
+        }
+        cc.putImageData(out, 0, 0);
+        ctx.drawImage(contourCanvas, 0, 0);
+      } else {
+        // Fill mode: tint mask with selected color
+        const mw = maskCanvas.width, mh = maskCanvas.height;
+        const tintCanvas = document.createElement("canvas");
+        tintCanvas.width = mw;
+        tintCanvas.height = mh;
+        const tc = tintCanvas.getContext("2d")!;
+        tc.drawImage(maskCanvas, 0, 0);
+        const tData = tc.getImageData(0, 0, mw, mh);
+        const td = tData.data;
+        const [cr, cg, cb] = maskColorRef.current;
+        for (let i = 0; i < td.length; i += 4) {
+          if (td[i + 3] > 0) {
+            td[i] = cr; td[i + 1] = cg; td[i + 2] = cb;
+          }
+        }
+        tc.putImageData(tData, 0, 0);
+        ctx.drawImage(tintCanvas, 0, 0);
+      }
       ctx.globalAlpha = 1;
     }
 
@@ -335,7 +402,7 @@ export default function LabelingTool({
         ctx.fillStyle = "rgba(0,0,0,1)";
       } else {
         ctx.globalCompositeOperation = "source-over";
-        ctx.fillStyle = `rgba(${MASK_COLOR[0]},${MASK_COLOR[1]},${MASK_COLOR[2]},1)`;
+        ctx.fillStyle = "rgba(255,255,255,1)";
       }
 
       const dist = Math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2);
@@ -573,7 +640,7 @@ export default function LabelingTool({
       const ctx = mc.getContext("2d")!;
       ctx.clearRect(0, 0, mc.width, mc.height);
       ctx.drawImage(img, 0, 0, mc.width, mc.height);
-      grayscaleToColored(ctx, mc.width, mc.height, MASK_COLOR);
+      grayscaleToColored(ctx, mc.width, mc.height, [255, 255, 255]);
       setDirty(true);
       requestRender();
       autoSaveFnRef.current();
@@ -604,7 +671,7 @@ export default function LabelingTool({
           if (url) {
             const msk = await loadImg(url);
             ctx.drawImage(msk, 0, 0);
-            grayscaleToColored(ctx, mc.width, mc.height, MASK_COLOR);
+            grayscaleToColored(ctx, mc.width, mc.height, [255, 255, 255]);
             URL.revokeObjectURL(url);
           }
         }
@@ -613,7 +680,7 @@ export default function LabelingTool({
       try {
         const msk = await loadImg(`/data/${dataset.name}/vessel/${imageName}.png`);
         ctx.drawImage(msk, 0, 0);
-        grayscaleToColored(ctx, mc.width, mc.height, MASK_COLOR);
+        grayscaleToColored(ctx, mc.width, mc.height, [255, 255, 255]);
       } catch { /* no vessel file */ }
     }
 
@@ -953,7 +1020,7 @@ export default function LabelingTool({
       if (!loaded) {
         if (msk) {
           mctx.drawImage(msk, 0, 0);
-          grayscaleToColored(mctx, mc.width, mc.height, MASK_COLOR);
+          grayscaleToColored(mctx, mc.width, mc.height, [255, 255, 255]);
         }
         setAutoSaved(false);
       }
@@ -1067,7 +1134,7 @@ export default function LabelingTool({
 
   useEffect(() => {
     requestRender();
-  }, [showMask, maskOpacity, brushSize, tool, brightness, contrast, requestRender]);
+  }, [showMask, maskOpacity, brushSize, tool, brightness, contrast, maskColorIdx, maskMode, requestRender]);
 
   // ===================== CURSOR STYLE =====================
   const cursorStyle =
@@ -1207,6 +1274,34 @@ export default function LabelingTool({
           title="V to toggle"
         >
           {showMask ? "Mask ON" : "Mask OFF"}
+        </button>
+
+        {/* Mask Color */}
+        <div className="flex items-center gap-1">
+          {MASK_COLORS.map((c, i) => (
+            <button
+              key={c.name}
+              onClick={() => setMaskColorIdx(i)}
+              className={`w-5 h-5 rounded-full border-2 transition-colors ${
+                maskColorIdx === i ? "border-white scale-110" : "border-gray-600"
+              }`}
+              style={{ background: c.hex }}
+              title={c.name}
+            />
+          ))}
+        </div>
+
+        {/* Mask Mode: Fill / Contour */}
+        <button
+          onClick={() => setMaskMode((m) => m === "fill" ? "contour" : "fill")}
+          className={`px-2 py-1 rounded transition-colors text-xs ${
+            maskMode === "contour"
+              ? "bg-purple-600 text-white"
+              : "bg-gray-700 border border-gray-600 hover:bg-gray-600"
+          }`}
+          title="Toggle contour/fill mode"
+        >
+          {maskMode === "contour" ? "Contour" : "Fill"}
         </button>
 
         <div className="w-px h-5 bg-gray-600 mx-1" />
