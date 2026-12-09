@@ -97,8 +97,8 @@ function grayscaleToColored(
   ctx.putImageData(data, 0, 0);
 }
 
-function lsKey(dataset: string, image: string) {
-  return `vmask:${dataset}:${image}`;
+function lsKey(root: string | null, dataset: string, image: string) {
+  return `vmask:${root ?? "default"}:${dataset}:${image}`;
 }
 
 /** Read a file from a directory handle as an object URL */
@@ -545,23 +545,23 @@ export default function LabelingTool({
     const mc = maskCanvasRef.current;
     if (!mc || !dataset || !imageName) return;
     try {
-      const key = lsKey(dataset.name, imageName);
+      const key = lsKey(rootDirName, dataset.name, imageName);
       localStorage.setItem(key, mc.toDataURL("image/png"));
       setAutoSaved(true);
     } catch {
       // localStorage full
     }
-  }, [dataset?.name, imageName]);
+  }, [rootDirName, dataset?.name, imageName]);
 
   useEffect(() => { autoSaveFnRef.current = autoSave; }, [autoSave]);
 
   const clearAutoSave = useCallback(() => {
     if (!dataset || !imageName) return;
     try {
-      localStorage.removeItem(lsKey(dataset.name, imageName));
+      localStorage.removeItem(lsKey(rootDirName, dataset.name, imageName));
       setAutoSaved(false);
     } catch { /* ignore */ }
-  }, [dataset?.name, imageName]);
+  }, [rootDirName, dataset?.name, imageName]);
 
   // ===================== MASK → DATA URL (binary black/white) =====================
   const maskToDataUrl = useCallback(() => {
@@ -1100,7 +1100,7 @@ export default function LabelingTool({
       // Try loading auto-saved mask from localStorage
       let loaded = false;
       try {
-        const saved = localStorage.getItem(lsKey(dsName, imgName));
+        const saved = localStorage.getItem(lsKey(rootDirName, dsName, imgName));
         if (saved) {
           const savedImg = await loadImg(saved);
           if (!cancelled) {
