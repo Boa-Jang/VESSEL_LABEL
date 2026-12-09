@@ -1162,17 +1162,13 @@ export default function LabelingTool({
         saveMaskFnRef.current();
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.key === "m") {
-        e.preventDefault();
-        setShowMask((p) => !p);
-        return;
-      }
 
       switch (e.key) {
         case "b": setTool("brush"); break;
         case "e": setTool("eraser"); break;
         case "h": setTool("pan"); break;
-        case "v": setShowMask((p) => !p); break;
+        case "v":
+        case "m": setShowMask((p) => !p); break;
         case "[":
           if (toolRef.current === "eraser") setEraserSize((p) => Math.max(1, p - 1));
           else setBrushSize((p) => Math.max(1, p - 1));
@@ -1505,7 +1501,7 @@ export default function LabelingTool({
 
         <span className="text-gray-500 text-xs hidden lg:block">
           B:Brush E:Eraser H:Pan Space:Pan V:Toggle []:Size F:Fit
-          Ctrl+Z:Undo Ctrl+Y:Redo Ctrl+M:Mask Shift+Drag:Bright/Contrast RClick:Erase
+          Ctrl+Z:Undo Ctrl+Y:Redo M/V:Mask Shift+Drag:Bright/Contrast RClick:Erase
         </span>
       </div>
 
