@@ -8,6 +8,7 @@ interface Dataset {
 }
 
 type Tool = "brush" | "eraser" | "pan";
+type SaveStatus = "idle" | "saving" | "saved" | "error";
 
 const MAX_UNDO = 30;
 const MASK_COLOR: [number, number, number] = [255, 255, 255]; // White overlay
@@ -49,8 +50,13 @@ function lsKey(dataset: string, image: string) {
   return `vmask:${dataset}:${image}`;
 }
 
-export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
+export default function LabelingTool({
+  datasets: initialDatasets,
+}: {
+  datasets: Dataset[];
+}) {
   // ===================== STATE =====================
+  const [datasets, setDatasets] = useState<Dataset[]>(initialDatasets);
   const [datasetIdx, setDatasetIdx] = useState(0);
   const [imageIdx, setImageIdx] = useState(0);
   const [tool, setTool] = useState<Tool>("brush");
@@ -69,6 +75,16 @@ export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
   const [contrast, setContrast] = useState(0);
   const [noiseSize, setNoiseSize] = useState(50);
   const [adjustHud, setAdjustHud] = useState(false);
+
+  // Custom folder loading
+  const [customRoot, setCustomRoot] = useState<string | null>(null);
+  const [folderInput, setFolderInput] = useState("");
+  const [folderLoading, setFolderLoading] = useState(false);
+  const [folderError, setFolderError] = useState("");
+
+  // Save status
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
 
   // ===================== REFS =====================
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -98,6 +114,7 @@ export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
   const dirtyRef = useRef(false);
   const brightnessRef = useRef(0);
   const contrastRef = useRef(0);
+  const customRootRef = useRef<string | null>(null);
 
   // History
   const undoStackRef = useRef<ImageData[]>([]);
@@ -109,10 +126,13 @@ export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
   // Function refs (for keyboard handler)
   const saveMaskFnRef = useRef<() => void>(() => {});
   const autoSaveFnRef = useRef<() => void>(() => {});
+  const saveToServerFnRef = useRef<() => Promise<boolean>>(() =>
+    Promise.resolve(false),
+  );
 
   // ===================== DERIVED =====================
   const dataset = datasets[datasetIdx];
-  const imageName = dataset.files[imageIdx];
+  const imageName = dataset?.files[imageIdx];
 
   // ===================== SYNC STATE → REFS =====================
   useEffect(() => {
@@ -136,6 +156,9 @@ export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
   useEffect(() => {
     contrastRef.current = contrast;
   }, [contrast]);
+  useEffect(() => {
+    customRootRef.current = customRoot;
+  }, [customRoot]);
 
   // ===================== RENDER =====================
   const render = useCallback(() => {
@@ -287,7 +310,10 @@ export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
     setDirty(true);
     requestRender();
     // Auto-save after undo
-    setTimeout(() => autoSaveFnRef.current(), 0);
+    setTimeout(() => {
+      autoSaveFnRef.current();
+      saveToServerFnRef.current();
+    }, 0);
   }, [requestRender]);
 
   const redo = useCallback(() => {
@@ -303,7 +329,10 @@ export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
     setDirty(true);
     requestRender();
     // Auto-save after redo
-    setTimeout(() => autoSaveFnRef.current(), 0);
+    setTimeout(() => {
+      autoSaveFnRef.current();
+      saveToServerFnRef.current();
+    }, 0);
   }, [requestRender]);
 
   // ===================== FIT VIEW =====================
@@ -325,7 +354,7 @@ export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
   // ===================== AUTO-SAVE (localStorage) =====================
   const autoSave = useCallback(() => {
     const mc = maskCanvasRef.current;
-    if (!mc) return;
+    if (!mc || !dataset || !imageName) return;
     try {
       const key = lsKey(dataset.name, imageName);
       localStorage.setItem(key, mc.toDataURL("image/png"));
@@ -333,7 +362,7 @@ export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
     } catch {
       // localStorage full — silently fail
     }
-  }, [dataset.name, imageName]);
+  }, [dataset?.name, imageName]);
 
   // Keep ref in sync
   useEffect(() => {
@@ -341,15 +370,16 @@ export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
   }, [autoSave]);
 
   const clearAutoSave = useCallback(() => {
+    if (!dataset || !imageName) return;
     try {
       localStorage.removeItem(lsKey(dataset.name, imageName));
       setAutoSaved(false);
     } catch {
       // ignore
     }
-  }, [dataset.name, imageName]);
+  }, [dataset?.name, imageName]);
 
-  // ===================== SAVE MASK =====================
+  // ===================== SAVE MASK (download) =====================
   const saveMask = useCallback(() => {
     const mc = maskCanvasRef.current;
     if (!mc) return;
@@ -384,10 +414,10 @@ export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
     saveMaskFnRef.current = saveMask;
   }, [saveMask]);
 
-  // ===================== SAVE TO SERVER (local dev) =====================
+  // ===================== SAVE TO SERVER =====================
   const saveToServer = useCallback(async () => {
     const mc = maskCanvasRef.current;
-    if (!mc) return false;
+    if (!mc || !dataset || !imageName) return false;
 
     const out = document.createElement("canvas");
     out.width = mc.width;
@@ -409,25 +439,97 @@ export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
     const dataUrl = out.toDataURL("image/png");
 
     try {
+      setSaveStatus("saving");
+      const body: Record<string, string> = {
+        dataset: dataset.name,
+        filename: imageName,
+        maskData: dataUrl,
+      };
+      if (customRootRef.current) {
+        body.root = customRootRef.current;
+      }
+
       const res = await fetch("/api/save-mask", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          dataset: dataset.name,
-          filename: imageName,
-          maskData: dataUrl,
-        }),
+        body: JSON.stringify(body),
       });
 
       if (res.ok) {
         setDirty(false);
+        setSaveStatus("saved");
+        // Clear "saved" status after 2s
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = setTimeout(() => setSaveStatus("idle"), 2000);
         return true;
+      } else {
+        setSaveStatus("error");
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = setTimeout(() => setSaveStatus("idle"), 3000);
       }
     } catch {
-      // Fall through
+      setSaveStatus("error");
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = setTimeout(() => setSaveStatus("idle"), 3000);
     }
     return false;
-  }, [dataset.name, imageName]);
+  }, [dataset?.name, imageName]);
+
+  // Keep ref in sync
+  useEffect(() => {
+    saveToServerFnRef.current = saveToServer;
+  }, [saveToServer]);
+
+  // ===================== LOAD CUSTOM FOLDER =====================
+  const loadFolder = useCallback(async () => {
+    const root = folderInput.trim();
+    if (!root) return;
+
+    setFolderLoading(true);
+    setFolderError("");
+
+    try {
+      const res = await fetch("/api/load-dir", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ root }),
+      });
+
+      const data = await res.json();
+
+      if (!res.ok) {
+        setFolderError(data.error || "Failed to load");
+        setFolderLoading(false);
+        return;
+      }
+
+      if (!data.datasets || data.datasets.length === 0) {
+        setFolderError("No datasets found (need dirs with image/ subfolder)");
+        setFolderLoading(false);
+        return;
+      }
+
+      setCustomRoot(data.root);
+      setDatasets(data.datasets);
+      setDatasetIdx(0);
+      setImageIdx(0);
+      setFolderError("");
+    } catch {
+      setFolderError("Network error");
+    } finally {
+      setFolderLoading(false);
+    }
+  }, [folderInput]);
+
+  // Reset to default public/data
+  const resetToDefault = useCallback(() => {
+    setCustomRoot(null);
+    setDatasets(initialDatasets);
+    setDatasetIdx(0);
+    setImageIdx(0);
+    setFolderInput("");
+    setFolderError("");
+  }, [initialDatasets]);
 
   // ===================== LOAD MASK FROM FILE =====================
   const loadMaskFile = useCallback(() => {
@@ -456,20 +558,39 @@ export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
   const resetMask = useCallback(async () => {
     if (!confirm("Reset to original mask? Current changes will be lost."))
       return;
-    const msk = await loadImg(
-      `/data/${dataset.name}/vessel/${imageName}.png`,
-    );
-    const mc = maskCanvasRef.current;
-    if (!mc) return;
-    pushUndo();
-    const ctx = mc.getContext("2d")!;
-    ctx.clearRect(0, 0, mc.width, mc.height);
-    ctx.drawImage(msk, 0, 0);
-    grayscaleToColored(ctx, mc.width, mc.height, MASK_COLOR);
-    setDirty(false);
-    requestRender();
-    clearAutoSave();
-  }, [dataset.name, imageName, pushUndo, requestRender, clearAutoSave]);
+    if (!dataset || !imageName) return;
+
+    let mskSrc: string;
+    if (customRoot) {
+      mskSrc = `/api/serve-file?root=${encodeURIComponent(customRoot)}&dataset=${encodeURIComponent(dataset.name)}&type=vessel&file=${encodeURIComponent(imageName + ".png")}`;
+    } else {
+      mskSrc = `/data/${dataset.name}/vessel/${imageName}.png`;
+    }
+
+    try {
+      const msk = await loadImg(mskSrc);
+      const mc = maskCanvasRef.current;
+      if (!mc) return;
+      pushUndo();
+      const ctx = mc.getContext("2d")!;
+      ctx.clearRect(0, 0, mc.width, mc.height);
+      ctx.drawImage(msk, 0, 0);
+      grayscaleToColored(ctx, mc.width, mc.height, MASK_COLOR);
+      setDirty(false);
+      requestRender();
+      clearAutoSave();
+    } catch {
+      // If mask doesn't exist, just clear
+      const mc = maskCanvasRef.current;
+      if (!mc) return;
+      pushUndo();
+      const ctx = mc.getContext("2d")!;
+      ctx.clearRect(0, 0, mc.width, mc.height);
+      setDirty(false);
+      requestRender();
+      clearAutoSave();
+    }
+  }, [customRoot, dataset?.name, imageName, pushUndo, requestRender, clearAutoSave]);
 
   // ===================== CLEAN NOISE (remove small components) =====================
   const cleanNoise = useCallback(
@@ -543,6 +664,7 @@ export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
       setDirty(true);
       requestRender();
       autoSaveFnRef.current();
+      saveToServerFnRef.current();
 
       console.log(
         `Cleaned ${removed} noise pixels (${sizes.filter((s) => s < minSize).length} components removed)`,
@@ -674,9 +796,10 @@ export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
       prevToolRef.current = null;
     }
 
-    // Auto-save after each stroke
+    // Auto-save after each stroke (localStorage + server file)
     if (wasDrawing) {
       autoSaveFnRef.current();
+      saveToServerFnRef.current();
     }
   }, []);
 
@@ -726,21 +849,49 @@ export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
 
   // ===================== LOAD IMAGE =====================
   useEffect(() => {
+    if (!dataset || !imageName) return;
     let cancelled = false;
 
     async function load() {
       setLoading(true);
 
-      const dsName = datasets[datasetIdx].name;
-      const imgName = datasets[datasetIdx].files[imageIdx];
+      const dsName = dataset.name;
+      const imgName = imageName;
 
-      const imgPath = `/data/${dsName}/image/${imgName}.png`;
-      const mskPath = `/data/${dsName}/vessel/${imgName}.png`;
+      let imgPath: string;
+      let mskPath: string;
 
-      const [img, msk] = await Promise.all([
-        loadImg(imgPath),
-        loadImg(mskPath),
-      ]);
+      if (customRoot) {
+        const params = new URLSearchParams({
+          root: customRoot,
+          dataset: dsName,
+          file: imgName + ".png",
+        });
+        imgPath = `/api/serve-file?${params.toString()}&type=image`;
+        mskPath = `/api/serve-file?${params.toString()}&type=vessel`;
+      } else {
+        imgPath = `/data/${dsName}/image/${imgName}.png`;
+        mskPath = `/data/${dsName}/vessel/${imgName}.png`;
+      }
+
+      const img = await loadImg(imgPath);
+      if (cancelled) return;
+
+      // For custom root, mask might not exist (204 response)
+      let msk: HTMLImageElement | null = null;
+      try {
+        if (customRoot) {
+          const mskRes = await fetch(mskPath);
+          if (mskRes.ok) {
+            const blob = await mskRes.blob();
+            msk = await loadImg(URL.createObjectURL(blob));
+          }
+        } else {
+          msk = await loadImg(mskPath);
+        }
+      } catch {
+        // Mask doesn't exist — will start with blank
+      }
 
       if (cancelled) return;
 
@@ -780,8 +931,10 @@ export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
 
       // Fall back to original mask
       if (!loaded) {
-        mctx.drawImage(msk, 0, 0);
-        grayscaleToColored(mctx, mc.width, mc.height, MASK_COLOR);
+        if (msk) {
+          mctx.drawImage(msk, 0, 0);
+          grayscaleToColored(mctx, mc.width, mc.height, MASK_COLOR);
+        }
         setAutoSaved(false);
       }
 
@@ -790,6 +943,7 @@ export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
       setUndoCount(0);
       setRedoCount(0);
       setDirty(false);
+      setSaveStatus("idle");
       setLoading(false);
 
       requestAnimationFrame(() => {
@@ -802,7 +956,7 @@ export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [datasetIdx, imageIdx]);
+  }, [datasetIdx, imageIdx, customRoot, datasets]);
 
   // ===================== CANVAS RESIZE =====================
   useEffect(() => {
@@ -924,9 +1078,57 @@ export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
     cb();
   };
 
+  if (!dataset) {
+    return (
+      <div className="h-screen flex items-center justify-center bg-gray-900 text-gray-100 font-mono">
+        No datasets loaded.
+      </div>
+    );
+  }
+
   // ===================== JSX =====================
   return (
     <div className="h-screen flex flex-col bg-gray-900 text-gray-100 select-none font-mono text-sm">
+      {/* Folder Load Bar */}
+      <div className="flex items-center gap-2 px-3 py-1.5 bg-gray-800/60 border-b border-gray-700">
+        <span className="text-gray-400 text-xs shrink-0">Folder:</span>
+        <input
+          type="text"
+          value={folderInput}
+          onChange={(e) => setFolderInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") loadFolder();
+          }}
+          placeholder="/absolute/path/to/data"
+          className="flex-1 bg-gray-700 text-gray-100 px-2 py-1 rounded text-xs border border-gray-600 focus:outline-none focus:border-blue-500 min-w-0"
+        />
+        <button
+          onClick={loadFolder}
+          disabled={folderLoading || !folderInput.trim()}
+          className="px-3 py-1 bg-blue-700 rounded border border-blue-600 hover:bg-blue-600 transition-colors text-xs disabled:opacity-40"
+        >
+          {folderLoading ? "Loading..." : "Load"}
+        </button>
+        {customRoot && (
+          <button
+            onClick={resetToDefault}
+            className="px-2 py-1 bg-gray-700 rounded border border-gray-600 hover:bg-gray-600 transition-colors text-xs"
+          >
+            Default
+          </button>
+        )}
+        {customRoot && (
+          <span className="text-green-400/80 text-xs truncate max-w-[300px]" title={customRoot}>
+            {customRoot}
+          </span>
+        )}
+        {folderError && (
+          <span className="text-red-400 text-xs truncate max-w-[300px]">
+            {folderError}
+          </span>
+        )}
+      </div>
+
       {/* Toolbar Row 1 */}
       <div className="flex flex-wrap items-center gap-2 px-3 py-1.5 bg-gray-800 border-b border-gray-700">
         {/* Dataset */}
@@ -1184,7 +1386,21 @@ export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
           </span>
         )}
 
-        {autoSaved && (
+        {/* Save status indicator */}
+        {saveStatus === "saving" && (
+          <span className="text-blue-400 ml-1 text-xs flex items-center gap-1">
+            <span className="w-3 h-3 border-2 border-blue-400 border-t-transparent rounded-full animate-spin inline-block" />
+            Saving...
+          </span>
+        )}
+        {saveStatus === "saved" && (
+          <span className="text-green-400 ml-1 text-xs">Saved to disk</span>
+        )}
+        {saveStatus === "error" && (
+          <span className="text-red-400 ml-1 text-xs">Save failed</span>
+        )}
+
+        {autoSaved && saveStatus === "idle" && (
           <span className="text-green-400/70 ml-1 text-xs">
             Auto-saved
           </span>
@@ -1231,6 +1447,11 @@ export default function LabelingTool({ datasets }: { datasets: Dataset[] }) {
       <div className="flex items-center gap-4 px-3 py-1 bg-gray-800 border-t border-gray-700 text-xs text-gray-400">
         <span>{imageInfo || "Move cursor over image"}</span>
         <div className="flex-1" />
+        {customRoot && (
+          <span className="text-blue-400/60 truncate max-w-[400px]">
+            {customRoot}
+          </span>
+        )}
         <span>
           Dataset: {dataset.name} | Image {imageIdx + 1}/
           {dataset.files.length}

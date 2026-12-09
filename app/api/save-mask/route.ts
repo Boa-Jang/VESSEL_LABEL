@@ -4,7 +4,7 @@ import path from "path";
 
 export async function POST(req: NextRequest) {
   try {
-    const { dataset, filename, maskData } = await req.json();
+    const { dataset, filename, maskData, root } = await req.json();
 
     if (!dataset || !filename || !maskData) {
       return NextResponse.json(
@@ -20,22 +20,28 @@ export async function POST(req: NextRequest) {
     const base64 = maskData.replace(/^data:image\/png;base64,/, "");
     const buffer = Buffer.from(base64, "base64");
 
-    const outDir = path.join(
-      process.cwd(),
-      "public",
-      "data",
-      safeDataset,
-      "vessel",
-    );
-    const outPath = path.join(outDir, `${safeFilename}.png`);
-
-    if (!fs.existsSync(outDir)) {
-      return NextResponse.json(
-        { error: "Dataset directory not found" },
-        { status: 404 },
+    let outDir: string;
+    if (root) {
+      // Custom root path
+      const absRoot = path.resolve(root);
+      outDir = path.join(absRoot, safeDataset, "vessel");
+    } else {
+      // Default: public/data/
+      outDir = path.join(
+        process.cwd(),
+        "public",
+        "data",
+        safeDataset,
+        "vessel",
       );
     }
 
+    // Create vessel directory if it doesn't exist
+    if (!fs.existsSync(outDir)) {
+      fs.mkdirSync(outDir, { recursive: true });
+    }
+
+    const outPath = path.join(outDir, `${safeFilename}.png`);
     fs.writeFileSync(outPath, buffer);
 
     return NextResponse.json({ success: true, path: outPath });
