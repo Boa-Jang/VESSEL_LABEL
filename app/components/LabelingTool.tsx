@@ -2,6 +2,13 @@
 
 import { useRef, useState, useEffect, useCallback } from "react";
 
+// File System Access API — entries() not yet in TS lib.dom
+declare global {
+  interface FileSystemDirectoryHandle {
+    entries(): AsyncIterableIterator<[string, FileSystemHandle]>;
+  }
+}
+
 interface Dataset {
   name: string;
   files: string[];
@@ -12,6 +19,7 @@ type SaveStatus = "idle" | "saving" | "saved" | "error";
 
 const MAX_UNDO = 30;
 const MASK_COLOR: [number, number, number] = [255, 255, 255]; // White overlay
+const IMG_EXT = /\.(png|jpe?g|tiff?|bmp|webp)$/i;
 
 function loadImg(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -50,6 +58,92 @@ function lsKey(dataset: string, image: string) {
   return `vmask:${dataset}:${image}`;
 }
 
+/** Read a file from a directory handle as an object URL */
+async function readFileAsURL(
+  dirHandle: FileSystemDirectoryHandle,
+  ...pathParts: string[]
+): Promise<string | null> {
+  try {
+    let current: FileSystemDirectoryHandle = dirHandle;
+    for (let i = 0; i < pathParts.length - 1; i++) {
+      current = await current.getDirectoryHandle(pathParts[i]);
+    }
+    const fh = await current.getFileHandle(pathParts[pathParts.length - 1]);
+    const file = await fh.getFile();
+    return URL.createObjectURL(file);
+  } catch {
+    return null;
+  }
+}
+
+/** Write a PNG data URL to a file via File System Access API */
+async function writeFileToDirHandle(
+  dirHandle: FileSystemDirectoryHandle,
+  subDirs: string[],
+  fileName: string,
+  dataUrl: string,
+): Promise<boolean> {
+  try {
+    let current: FileSystemDirectoryHandle = dirHandle;
+    for (const sub of subDirs) {
+      current = await current.getDirectoryHandle(sub, { create: true });
+    }
+    const fh = await current.getFileHandle(fileName, { create: true });
+    const writable = await fh.createWritable();
+    const base64 = dataUrl.replace(/^data:image\/png;base64,/, "");
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    await writable.write(bytes);
+    await writable.close();
+    return true;
+  } catch (e) {
+    console.warn("[save] write failed:", e);
+    return false;
+  }
+}
+
+/** Scan a root directory handle for datasets (dirs with image/ subfolder) */
+async function scanDirHandle(
+  rootHandle: FileSystemDirectoryHandle,
+): Promise<Dataset[]> {
+  const datasets: Dataset[] = [];
+  for await (const [name, handle] of rootHandle.entries()) {
+    if (handle.kind !== "directory") continue;
+    const dirH = handle as FileSystemDirectoryHandle;
+    try {
+      const imgDir = await dirH.getDirectoryHandle("image");
+      const files: string[] = [];
+      for await (const [fname] of imgDir.entries()) {
+        if (IMG_EXT.test(fname)) {
+          files.push(fname.replace(/\.[^.]+$/, ""));
+        }
+      }
+      files.sort();
+      if (files.length > 0) {
+        datasets.push({ name, files });
+      }
+    } catch {
+      // No image/ subfolder — skip
+    }
+  }
+  datasets.sort((a, b) => a.name.localeCompare(b.name));
+  return datasets;
+}
+
+/** Find the actual file extension for a stem in a directory */
+async function findFileWithStem(
+  dirHandle: FileSystemDirectoryHandle,
+  stem: string,
+): Promise<string | null> {
+  for await (const [fname] of dirHandle.entries()) {
+    if (IMG_EXT.test(fname) && fname.replace(/\.[^.]+$/, "") === stem) {
+      return fname;
+    }
+  }
+  return null;
+}
+
 export default function LabelingTool({
   datasets: initialDatasets,
 }: {
@@ -76,11 +170,10 @@ export default function LabelingTool({
   const [noiseSize, setNoiseSize] = useState(50);
   const [adjustHud, setAdjustHud] = useState(false);
 
-  // Custom folder loading
-  const [customRoot, setCustomRoot] = useState<string | null>(null);
-  const [folderInput, setFolderInput] = useState("");
+  // Folder handle (File System Access API)
+  const [rootDirName, setRootDirName] = useState<string | null>(null);
   const [folderLoading, setFolderLoading] = useState(false);
-  const [folderError, setFolderError] = useState("");
+  const rootDirRef = useRef<FileSystemDirectoryHandle | null>(null);
 
   // Save status
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
@@ -114,7 +207,6 @@ export default function LabelingTool({
   const dirtyRef = useRef(false);
   const brightnessRef = useRef(0);
   const contrastRef = useRef(0);
-  const customRootRef = useRef<string | null>(null);
 
   // History
   const undoStackRef = useRef<ImageData[]>([]);
@@ -135,30 +227,13 @@ export default function LabelingTool({
   const imageName = dataset?.files[imageIdx];
 
   // ===================== SYNC STATE → REFS =====================
-  useEffect(() => {
-    toolRef.current = tool;
-  }, [tool]);
-  useEffect(() => {
-    brushSizeRef.current = brushSize;
-  }, [brushSize]);
-  useEffect(() => {
-    showMaskRef.current = showMask;
-  }, [showMask]);
-  useEffect(() => {
-    maskOpacityRef.current = maskOpacity;
-  }, [maskOpacity]);
-  useEffect(() => {
-    dirtyRef.current = dirty;
-  }, [dirty]);
-  useEffect(() => {
-    brightnessRef.current = brightness;
-  }, [brightness]);
-  useEffect(() => {
-    contrastRef.current = contrast;
-  }, [contrast]);
-  useEffect(() => {
-    customRootRef.current = customRoot;
-  }, [customRoot]);
+  useEffect(() => { toolRef.current = tool; }, [tool]);
+  useEffect(() => { brushSizeRef.current = brushSize; }, [brushSize]);
+  useEffect(() => { showMaskRef.current = showMask; }, [showMask]);
+  useEffect(() => { maskOpacityRef.current = maskOpacity; }, [maskOpacity]);
+  useEffect(() => { dirtyRef.current = dirty; }, [dirty]);
+  useEffect(() => { brightnessRef.current = brightness; }, [brightness]);
+  useEffect(() => { contrastRef.current = contrast; }, [contrast]);
 
   // ===================== RENDER =====================
   const render = useCallback(() => {
@@ -209,9 +284,8 @@ export default function LabelingTool({
       const activeTool = spaceRef.current ? "pan" : toolRef.current;
       if (activeTool !== "pan") {
         const realR = (brushSizeRef.current / 2) * z;
-        const displayR = Math.max(3, realR); // Minimum 3px so cursor is always visible
+        const displayR = Math.max(3, realR);
 
-        // Outer circle (actual brush size)
         ctx.beginPath();
         ctx.arc(mx, my, displayR, 0, Math.PI * 2);
         ctx.strokeStyle =
@@ -221,14 +295,12 @@ export default function LabelingTool({
         ctx.lineWidth = 1.5;
         ctx.stroke();
 
-        // Dark outline for contrast
         ctx.beginPath();
         ctx.arc(mx, my, displayR + 1, 0, Math.PI * 2);
         ctx.strokeStyle = "rgba(0,0,0,0.4)";
         ctx.lineWidth = 1;
         ctx.stroke();
 
-        // Center dot
         ctx.beginPath();
         ctx.arc(mx, my, 1.5, 0, Math.PI * 2);
         ctx.fillStyle = "rgba(255,255,255,0.8)";
@@ -288,9 +360,7 @@ export default function LabelingTool({
     const mc = maskCanvasRef.current;
     if (!mc) return;
     const ctx = mc.getContext("2d")!;
-    undoStackRef.current.push(
-      ctx.getImageData(0, 0, mc.width, mc.height),
-    );
+    undoStackRef.current.push(ctx.getImageData(0, 0, mc.width, mc.height));
     if (undoStackRef.current.length > MAX_UNDO) undoStackRef.current.shift();
     redoStackRef.current = [];
     setUndoCount(undoStackRef.current.length);
@@ -301,15 +371,12 @@ export default function LabelingTool({
     const mc = maskCanvasRef.current;
     if (!mc || !undoStackRef.current.length) return;
     const ctx = mc.getContext("2d")!;
-    redoStackRef.current.push(
-      ctx.getImageData(0, 0, mc.width, mc.height),
-    );
+    redoStackRef.current.push(ctx.getImageData(0, 0, mc.width, mc.height));
     ctx.putImageData(undoStackRef.current.pop()!, 0, 0);
     setUndoCount(undoStackRef.current.length);
     setRedoCount(redoStackRef.current.length);
     setDirty(true);
     requestRender();
-    // Auto-save after undo
     setTimeout(() => {
       autoSaveFnRef.current();
       saveToServerFnRef.current();
@@ -320,15 +387,12 @@ export default function LabelingTool({
     const mc = maskCanvasRef.current;
     if (!mc || !redoStackRef.current.length) return;
     const ctx = mc.getContext("2d")!;
-    undoStackRef.current.push(
-      ctx.getImageData(0, 0, mc.width, mc.height),
-    );
+    undoStackRef.current.push(ctx.getImageData(0, 0, mc.width, mc.height));
     ctx.putImageData(redoStackRef.current.pop()!, 0, 0);
     setUndoCount(undoStackRef.current.length);
     setRedoCount(redoStackRef.current.length);
     setDirty(true);
     requestRender();
-    // Auto-save after redo
     setTimeout(() => {
       autoSaveFnRef.current();
       saveToServerFnRef.current();
@@ -360,175 +424,138 @@ export default function LabelingTool({
       localStorage.setItem(key, mc.toDataURL("image/png"));
       setAutoSaved(true);
     } catch {
-      // localStorage full — silently fail
+      // localStorage full
     }
   }, [dataset?.name, imageName]);
 
-  // Keep ref in sync
-  useEffect(() => {
-    autoSaveFnRef.current = autoSave;
-  }, [autoSave]);
+  useEffect(() => { autoSaveFnRef.current = autoSave; }, [autoSave]);
 
   const clearAutoSave = useCallback(() => {
     if (!dataset || !imageName) return;
     try {
       localStorage.removeItem(lsKey(dataset.name, imageName));
       setAutoSaved(false);
-    } catch {
-      // ignore
-    }
+    } catch { /* ignore */ }
   }, [dataset?.name, imageName]);
+
+  // ===================== MASK → DATA URL (binary black/white) =====================
+  const maskToDataUrl = useCallback(() => {
+    const mc = maskCanvasRef.current;
+    if (!mc) return null;
+    const out = document.createElement("canvas");
+    out.width = mc.width;
+    out.height = mc.height;
+    const ctx = out.getContext("2d")!;
+    const src = mc.getContext("2d")!.getImageData(0, 0, mc.width, mc.height);
+    const dst = ctx.createImageData(mc.width, mc.height);
+    for (let i = 0; i < src.data.length; i += 4) {
+      const val = src.data[i + 3] > 128 ? 255 : 0;
+      dst.data[i] = val;
+      dst.data[i + 1] = val;
+      dst.data[i + 2] = val;
+      dst.data[i + 3] = 255;
+    }
+    ctx.putImageData(dst, 0, 0);
+    return out.toDataURL("image/png");
+  }, []);
 
   // ===================== SAVE MASK (download) =====================
   const saveMask = useCallback(() => {
-    const mc = maskCanvasRef.current;
-    if (!mc) return;
-
-    const out = document.createElement("canvas");
-    out.width = mc.width;
-    out.height = mc.height;
-    const ctx = out.getContext("2d")!;
-
-    const src = mc.getContext("2d")!.getImageData(0, 0, mc.width, mc.height);
-    const dst = ctx.createImageData(mc.width, mc.height);
-
-    for (let i = 0; i < src.data.length; i += 4) {
-      const val = src.data[i + 3] > 128 ? 255 : 0;
-      dst.data[i] = val;
-      dst.data[i + 1] = val;
-      dst.data[i + 2] = val;
-      dst.data[i + 3] = 255;
-    }
-
-    ctx.putImageData(dst, 0, 0);
-
+    const dataUrl = maskToDataUrl();
+    if (!dataUrl) return;
     const link = document.createElement("a");
     link.download = `${imageName}.png`;
-    link.href = out.toDataURL("image/png");
+    link.href = dataUrl;
     link.click();
-
     setDirty(false);
-  }, [imageName]);
+  }, [imageName, maskToDataUrl]);
 
-  useEffect(() => {
-    saveMaskFnRef.current = saveMask;
-  }, [saveMask]);
+  useEffect(() => { saveMaskFnRef.current = saveMask; }, [saveMask]);
 
-  // ===================== SAVE TO SERVER =====================
+  // ===================== SAVE TO DISK =====================
   const saveToServer = useCallback(async () => {
-    const mc = maskCanvasRef.current;
-    if (!mc || !dataset || !imageName) return false;
+    const dataUrl = maskToDataUrl();
+    if (!dataUrl || !dataset || !imageName) return false;
 
-    const out = document.createElement("canvas");
-    out.width = mc.width;
-    out.height = mc.height;
-    const ctx = out.getContext("2d")!;
+    setSaveStatus("saving");
+    clearTimeout(saveTimerRef.current);
 
-    const src = mc.getContext("2d")!.getImageData(0, 0, mc.width, mc.height);
-    const dst = ctx.createImageData(mc.width, mc.height);
+    let ok = false;
 
-    for (let i = 0; i < src.data.length; i += 4) {
-      const val = src.data[i + 3] > 128 ? 255 : 0;
-      dst.data[i] = val;
-      dst.data[i + 1] = val;
-      dst.data[i + 2] = val;
-      dst.data[i + 3] = 255;
+    // Try File System Access API first (browser-side save)
+    const rootDir = rootDirRef.current;
+    if (rootDir) {
+      ok = await writeFileToDirHandle(
+        rootDir,
+        [dataset.name, "vessel"],
+        imageName + ".png",
+        dataUrl,
+      );
+    } else {
+      // Fallback: server API for default public/data/
+      try {
+        const res = await fetch("/api/save-mask", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            dataset: dataset.name,
+            filename: imageName,
+            maskData: dataUrl,
+          }),
+        });
+        ok = res.ok;
+      } catch { /* network error */ }
     }
 
-    ctx.putImageData(dst, 0, 0);
-    const dataUrl = out.toDataURL("image/png");
-
-    try {
-      setSaveStatus("saving");
-      const body: Record<string, string> = {
-        dataset: dataset.name,
-        filename: imageName,
-        maskData: dataUrl,
-      };
-      if (customRootRef.current) {
-        body.root = customRootRef.current;
-      }
-
-      const res = await fetch("/api/save-mask", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-
-      if (res.ok) {
-        setDirty(false);
-        setSaveStatus("saved");
-        // Clear "saved" status after 2s
-        clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = setTimeout(() => setSaveStatus("idle"), 2000);
-        return true;
-      } else {
-        setSaveStatus("error");
-        clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = setTimeout(() => setSaveStatus("idle"), 3000);
-      }
-    } catch {
+    if (ok) {
+      setDirty(false);
+      setSaveStatus("saved");
+      saveTimerRef.current = setTimeout(() => setSaveStatus("idle"), 2000);
+    } else {
       setSaveStatus("error");
-      clearTimeout(saveTimerRef.current);
       saveTimerRef.current = setTimeout(() => setSaveStatus("idle"), 3000);
     }
-    return false;
-  }, [dataset?.name, imageName]);
+    return ok;
+  }, [dataset?.name, imageName, maskToDataUrl]);
 
-  // Keep ref in sync
-  useEffect(() => {
-    saveToServerFnRef.current = saveToServer;
-  }, [saveToServer]);
+  useEffect(() => { saveToServerFnRef.current = saveToServer; }, [saveToServer]);
 
-  // ===================== LOAD CUSTOM FOLDER =====================
-  const loadFolder = useCallback(async () => {
-    const root = folderInput.trim();
-    if (!root) return;
-
-    setFolderLoading(true);
-    setFolderError("");
-
+  // ===================== OPEN FOLDER (showDirectoryPicker) =====================
+  const openFolder = useCallback(async () => {
+    if (!("showDirectoryPicker" in window)) {
+      alert("This browser does not support folder picker. Use Chrome or Edge.");
+      return;
+    }
     try {
-      const res = await fetch("/api/load-dir", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ root }),
-      });
-
-      const data = await res.json();
-
-      if (!res.ok) {
-        setFolderError(data.error || "Failed to load");
+      setFolderLoading(true);
+      const dirHandle = await (window as unknown as { showDirectoryPicker: (opts?: object) => Promise<FileSystemDirectoryHandle> }).showDirectoryPicker({ mode: "readwrite" });
+      const scanned = await scanDirHandle(dirHandle);
+      if (scanned.length === 0) {
+        alert("No datasets found. Need subdirectories with image/ folder.\n\nExpected:\n  root/\n    dataset_name/\n      image/\n        *.png");
         setFolderLoading(false);
         return;
       }
-
-      if (!data.datasets || data.datasets.length === 0) {
-        setFolderError("No datasets found (need dirs with image/ subfolder)");
-        setFolderLoading(false);
-        return;
-      }
-
-      setCustomRoot(data.root);
-      setDatasets(data.datasets);
+      rootDirRef.current = dirHandle;
+      setRootDirName(dirHandle.name);
+      setDatasets(scanned);
       setDatasetIdx(0);
       setImageIdx(0);
-      setFolderError("");
-    } catch {
-      setFolderError("Network error");
+    } catch (e) {
+      if ((e as DOMException).name !== "AbortError") {
+        console.error("Folder open failed:", e);
+      }
     } finally {
       setFolderLoading(false);
     }
-  }, [folderInput]);
+  }, []);
 
   // Reset to default public/data
   const resetToDefault = useCallback(() => {
-    setCustomRoot(null);
+    rootDirRef.current = null;
+    setRootDirName(null);
     setDatasets(initialDatasets);
     setDatasetIdx(0);
     setImageIdx(0);
-    setFolderInput("");
-    setFolderError("");
   }, [initialDatasets]);
 
   // ===================== LOAD MASK FROM FILE =====================
@@ -556,43 +583,46 @@ export default function LabelingTool({
 
   // ===================== RESET MASK =====================
   const resetMask = useCallback(async () => {
-    if (!confirm("Reset to original mask? Current changes will be lost."))
-      return;
+    if (!confirm("Reset to original mask? Current changes will be lost.")) return;
     if (!dataset || !imageName) return;
 
-    let mskSrc: string;
-    if (customRoot) {
-      mskSrc = `/api/serve-file?root=${encodeURIComponent(customRoot)}&dataset=${encodeURIComponent(dataset.name)}&type=vessel&file=${encodeURIComponent(imageName + ".png")}`;
+    const mc = maskCanvasRef.current;
+    if (!mc) return;
+    pushUndo();
+    const ctx = mc.getContext("2d")!;
+    ctx.clearRect(0, 0, mc.width, mc.height);
+
+    // Try loading original mask
+    const rootDir = rootDirRef.current;
+    if (rootDir) {
+      try {
+        const dsDir = await rootDir.getDirectoryHandle(dataset.name);
+        const vesselDir = await dsDir.getDirectoryHandle("vessel");
+        const fname = await findFileWithStem(vesselDir, imageName);
+        if (fname) {
+          const url = await readFileAsURL(rootDir, dataset.name, "vessel", fname);
+          if (url) {
+            const msk = await loadImg(url);
+            ctx.drawImage(msk, 0, 0);
+            grayscaleToColored(ctx, mc.width, mc.height, MASK_COLOR);
+            URL.revokeObjectURL(url);
+          }
+        }
+      } catch { /* no vessel file */ }
     } else {
-      mskSrc = `/data/${dataset.name}/vessel/${imageName}.png`;
+      try {
+        const msk = await loadImg(`/data/${dataset.name}/vessel/${imageName}.png`);
+        ctx.drawImage(msk, 0, 0);
+        grayscaleToColored(ctx, mc.width, mc.height, MASK_COLOR);
+      } catch { /* no vessel file */ }
     }
 
-    try {
-      const msk = await loadImg(mskSrc);
-      const mc = maskCanvasRef.current;
-      if (!mc) return;
-      pushUndo();
-      const ctx = mc.getContext("2d")!;
-      ctx.clearRect(0, 0, mc.width, mc.height);
-      ctx.drawImage(msk, 0, 0);
-      grayscaleToColored(ctx, mc.width, mc.height, MASK_COLOR);
-      setDirty(false);
-      requestRender();
-      clearAutoSave();
-    } catch {
-      // If mask doesn't exist, just clear
-      const mc = maskCanvasRef.current;
-      if (!mc) return;
-      pushUndo();
-      const ctx = mc.getContext("2d")!;
-      ctx.clearRect(0, 0, mc.width, mc.height);
-      setDirty(false);
-      requestRender();
-      clearAutoSave();
-    }
-  }, [customRoot, dataset?.name, imageName, pushUndo, requestRender, clearAutoSave]);
+    setDirty(false);
+    requestRender();
+    clearAutoSave();
+  }, [dataset?.name, imageName, pushUndo, requestRender, clearAutoSave]);
 
-  // ===================== CLEAN NOISE (remove small components) =====================
+  // ===================== CLEAN NOISE =====================
   const cleanNoise = useCallback(
     (minSize: number) => {
       const mc = maskCanvasRef.current;
@@ -601,40 +631,31 @@ export default function LabelingTool({
 
       const ctx = mc.getContext("2d")!;
       const data = ctx.getImageData(0, 0, mc.width, mc.height);
-      const w = mc.width,
-        h = mc.height,
-        n = w * h;
+      const w = mc.width, h = mc.height, n = w * h;
 
-      // Build binary mask from alpha channel
       const mask = new Uint8Array(n);
       for (let i = 0; i < n; i++) {
         mask[i] = data.data[i * 4 + 3] > 128 ? 1 : 0;
       }
 
-      // Connected component labeling (8-connected DFS)
       const labels = new Int32Array(n).fill(-1);
       const sizes: number[] = [];
       let numLabels = 0;
 
       for (let i = 0; i < n; i++) {
         if (mask[i] === 0 || labels[i] !== -1) continue;
-
         const label = numLabels++;
         let size = 0;
         const stack: number[] = [i];
         labels[i] = label;
-
         while (stack.length > 0) {
           const cur = stack.pop()!;
           size++;
-          const cx = cur % w,
-            cy = (cur / w) | 0;
-
+          const cx = cur % w, cy = (cur / w) | 0;
           for (let dy = -1; dy <= 1; dy++) {
             for (let dx = -1; dx <= 1; dx++) {
               if (dx === 0 && dy === 0) continue;
-              const nx = cx + dx,
-                ny = cy + dy;
+              const nx = cx + dx, ny = cy + dy;
               if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
               const ni = ny * w + nx;
               if (mask[ni] === 1 && labels[ni] === -1) {
@@ -644,11 +665,9 @@ export default function LabelingTool({
             }
           }
         }
-
         sizes.push(size);
       }
 
-      // Remove small components
       let removed = 0;
       for (let i = 0; i < n; i++) {
         if (labels[i] >= 0 && sizes[labels[i]] < minSize) {
@@ -682,7 +701,6 @@ export default function LabelingTool({
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
 
-      // Right-click: temporarily switch to eraser
       if (e.button === 2) {
         e.preventDefault();
         prevToolRef.current = toolRef.current;
@@ -697,7 +715,6 @@ export default function LabelingTool({
         return;
       }
 
-      // Shift+drag: brightness/contrast adjustment
       if (e.shiftKey && e.button === 0) {
         isAdjustingRef.current = true;
         adjustStartRef.current = {
@@ -709,14 +726,12 @@ export default function LabelingTool({
         return;
       }
 
-      // Pan: space held, pan tool, or middle click
       if (spaceRef.current || toolRef.current === "pan" || e.button === 1) {
         isPanningRef.current = true;
         lastPosRef.current = { x, y };
         return;
       }
 
-      // Drawing
       if (toolRef.current === "brush" || toolRef.current === "eraser") {
         pushUndo();
         isDrawingRef.current = true;
@@ -789,14 +804,13 @@ export default function LabelingTool({
       setAdjustHud(false);
     }
 
-    // Restore tool after right-click erase
     if (prevToolRef.current !== null) {
       toolRef.current = prevToolRef.current;
       setTool(prevToolRef.current);
       prevToolRef.current = null;
     }
 
-    // Auto-save after each stroke (localStorage + server file)
+    // Auto-save after each stroke
     if (wasDrawing) {
       autoSaveFnRef.current();
       saveToServerFnRef.current();
@@ -817,11 +831,8 @@ export default function LabelingTool({
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
 
-      // Alt + scroll = brush size
       if (e.altKey) {
-        setBrushSize((p) =>
-          Math.max(1, Math.min(100, p + (e.deltaY > 0 ? -1 : 1))),
-        );
+        setBrushSize((p) => Math.max(1, Math.min(100, p + (e.deltaY > 0 ? -1 : 1))));
         requestRender();
         return;
       }
@@ -839,7 +850,6 @@ export default function LabelingTool({
     [requestRender],
   );
 
-  // Attach wheel with passive: false
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -857,48 +867,60 @@ export default function LabelingTool({
 
       const dsName = dataset.name;
       const imgName = imageName;
+      const rootDir = rootDirRef.current;
 
-      let imgPath: string;
-      let mskPath: string;
+      let imgUrl: string | null = null;
+      let mskUrl: string | null = null;
+      let revokeImg = false;
+      let revokeMsk = false;
 
-      if (customRoot) {
-        const params = new URLSearchParams({
-          root: customRoot,
-          dataset: dsName,
-          file: imgName + ".png",
-        });
-        imgPath = `/api/serve-file?${params.toString()}&type=image`;
-        mskPath = `/api/serve-file?${params.toString()}&type=vessel`;
-      } else {
-        imgPath = `/data/${dsName}/image/${imgName}.png`;
-        mskPath = `/data/${dsName}/vessel/${imgName}.png`;
-      }
-
-      const img = await loadImg(imgPath);
-      if (cancelled) return;
-
-      // For custom root, mask might not exist (204 response)
-      let msk: HTMLImageElement | null = null;
-      try {
-        if (customRoot) {
-          const mskRes = await fetch(mskPath);
-          if (mskRes.ok) {
-            const blob = await mskRes.blob();
-            msk = await loadImg(URL.createObjectURL(blob));
+      if (rootDir) {
+        // Browser File System Access API
+        try {
+          const dsDir = await rootDir.getDirectoryHandle(dsName);
+          const imgDir = await dsDir.getDirectoryHandle("image");
+          const imgFname = await findFileWithStem(imgDir, imgName);
+          if (imgFname) {
+            imgUrl = await readFileAsURL(rootDir, dsName, "image", imgFname);
+            revokeImg = true;
           }
-        } else {
-          msk = await loadImg(mskPath);
-        }
-      } catch {
-        // Mask doesn't exist — will start with blank
+        } catch { /* missing dir */ }
+
+        try {
+          const dsDir = await rootDir.getDirectoryHandle(dsName);
+          const vesselDir = await dsDir.getDirectoryHandle("vessel");
+          const mskFname = await findFileWithStem(vesselDir, imgName);
+          if (mskFname) {
+            mskUrl = await readFileAsURL(rootDir, dsName, "vessel", mskFname);
+            revokeMsk = true;
+          }
+        } catch { /* no vessel dir or file */ }
+      } else {
+        // Default: static public/data/
+        imgUrl = `/data/${dsName}/image/${imgName}.png`;
+        mskUrl = `/data/${dsName}/vessel/${imgName}.png`;
       }
 
-      if (cancelled) return;
+      if (!imgUrl) {
+        setLoading(false);
+        return;
+      }
 
-      if (!imgCanvasRef.current)
-        imgCanvasRef.current = document.createElement("canvas");
-      if (!maskCanvasRef.current)
-        maskCanvasRef.current = document.createElement("canvas");
+      const img = await loadImg(imgUrl);
+      if (cancelled) { if (revokeImg && imgUrl) URL.revokeObjectURL(imgUrl); return; }
+
+      let msk: HTMLImageElement | null = null;
+      if (mskUrl) {
+        try { msk = await loadImg(mskUrl); } catch { /* no mask */ }
+      }
+      if (cancelled) {
+        if (revokeImg && imgUrl) URL.revokeObjectURL(imgUrl);
+        if (revokeMsk && mskUrl) URL.revokeObjectURL(mskUrl);
+        return;
+      }
+
+      if (!imgCanvasRef.current) imgCanvasRef.current = document.createElement("canvas");
+      if (!maskCanvasRef.current) maskCanvasRef.current = document.createElement("canvas");
 
       const ic = imgCanvasRef.current;
       const mc = maskCanvasRef.current;
@@ -925,9 +947,7 @@ export default function LabelingTool({
             setAutoSaved(true);
           }
         }
-      } catch {
-        // localStorage unavailable or corrupt data
-      }
+      } catch { /* localStorage unavailable */ }
 
       // Fall back to original mask
       if (!loaded) {
@@ -937,6 +957,10 @@ export default function LabelingTool({
         }
         setAutoSaved(false);
       }
+
+      // Clean up blob URLs
+      if (revokeImg && imgUrl) URL.revokeObjectURL(imgUrl);
+      if (revokeMsk && mskUrl) URL.revokeObjectURL(mskUrl);
 
       undoStackRef.current = [];
       redoStackRef.current = [];
@@ -952,11 +976,9 @@ export default function LabelingTool({
     }
 
     load();
-    return () => {
-      cancelled = true;
-    };
+    return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [datasetIdx, imageIdx, customRoot, datasets]);
+  }, [datasetIdx, imageIdx, rootDirName, datasets]);
 
   // ===================== CANVAS RESIZE =====================
   useEffect(() => {
@@ -1006,38 +1028,22 @@ export default function LabelingTool({
       }
 
       switch (e.key) {
-        case "b":
-          setTool("brush");
-          break;
-        case "e":
-          setTool("eraser");
-          break;
-        case "h":
-          setTool("pan");
-          break;
-        case "v":
-          setShowMask((p) => !p);
-          break;
-        case "[":
-          setBrushSize((p) => Math.max(1, p - 1));
-          break;
-        case "]":
-          setBrushSize((p) => Math.min(100, p + 1));
-          break;
-        case "f":
-          fitToView();
-          break;
+        case "b": setTool("brush"); break;
+        case "e": setTool("eraser"); break;
+        case "h": setTool("pan"); break;
+        case "v": setShowMask((p) => !p); break;
+        case "[": setBrushSize((p) => Math.max(1, p - 1)); break;
+        case "]": setBrushSize((p) => Math.min(100, p + 1)); break;
+        case "f": fitToView(); break;
         case "ArrowRight":
           if (imageIdx < datasets[datasetIdx].files.length - 1) {
-            if (dirtyRef.current && !confirm("Unsaved changes. Continue?"))
-              return;
+            if (dirtyRef.current && !confirm("Unsaved changes. Continue?")) return;
             setImageIdx((i) => i + 1);
           }
           break;
         case "ArrowLeft":
           if (imageIdx > 0) {
-            if (dirtyRef.current && !confirm("Unsaved changes. Continue?"))
-              return;
+            if (dirtyRef.current && !confirm("Unsaved changes. Continue?")) return;
             setImageIdx((i) => i - 1);
           }
           break;
@@ -1059,7 +1065,6 @@ export default function LabelingTool({
     };
   }, [undo, redo, fitToView, imageIdx, datasetIdx, datasets]);
 
-  // Re-render on display state changes
   useEffect(() => {
     requestRender();
   }, [showMask, maskOpacity, brushSize, tool, brightness, contrast, requestRender]);
@@ -1067,9 +1072,7 @@ export default function LabelingTool({
   // ===================== CURSOR STYLE =====================
   const cursorStyle =
     spaceHeld || tool === "pan"
-      ? isPanningRef.current
-        ? "grabbing"
-        : "grab"
+      ? isPanningRef.current ? "grabbing" : "grab"
       : "none";
 
   // ===================== NAVIGATION HELPERS =====================
@@ -1089,48 +1092,32 @@ export default function LabelingTool({
   // ===================== JSX =====================
   return (
     <div className="h-screen flex flex-col bg-gray-900 text-gray-100 select-none font-mono text-sm">
-      {/* Folder Load Bar */}
-      <div className="flex items-center gap-2 px-3 py-1.5 bg-gray-800/60 border-b border-gray-700">
-        <span className="text-gray-400 text-xs shrink-0">Folder:</span>
-        <input
-          type="text"
-          value={folderInput}
-          onChange={(e) => setFolderInput(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") loadFolder();
-          }}
-          placeholder="/absolute/path/to/data"
-          className="flex-1 bg-gray-700 text-gray-100 px-2 py-1 rounded text-xs border border-gray-600 focus:outline-none focus:border-blue-500 min-w-0"
-        />
-        <button
-          onClick={loadFolder}
-          disabled={folderLoading || !folderInput.trim()}
-          className="px-3 py-1 bg-blue-700 rounded border border-blue-600 hover:bg-blue-600 transition-colors text-xs disabled:opacity-40"
-        >
-          {folderLoading ? "Loading..." : "Load"}
-        </button>
-        {customRoot && (
-          <button
-            onClick={resetToDefault}
-            className="px-2 py-1 bg-gray-700 rounded border border-gray-600 hover:bg-gray-600 transition-colors text-xs"
-          >
-            Default
-          </button>
-        )}
-        {customRoot && (
-          <span className="text-green-400/80 text-xs truncate max-w-[300px]" title={customRoot}>
-            {customRoot}
-          </span>
-        )}
-        {folderError && (
-          <span className="text-red-400 text-xs truncate max-w-[300px]">
-            {folderError}
-          </span>
-        )}
-      </div>
-
       {/* Toolbar Row 1 */}
       <div className="flex flex-wrap items-center gap-2 px-3 py-1.5 bg-gray-800 border-b border-gray-700">
+        {/* Open Folder */}
+        <button
+          onClick={openFolder}
+          disabled={folderLoading}
+          className="px-2.5 py-1 bg-indigo-700 rounded border border-indigo-600 hover:bg-indigo-600 transition-colors text-xs"
+        >
+          {folderLoading ? "Scanning..." : "Open Folder"}
+        </button>
+        {rootDirName && (
+          <>
+            <span className="text-green-400/80 text-xs truncate max-w-[200px]" title={rootDirName}>
+              {rootDirName}/
+            </span>
+            <button
+              onClick={resetToDefault}
+              className="px-1.5 py-0.5 bg-gray-700 rounded border border-gray-600 hover:bg-gray-600 transition-colors text-[10px]"
+            >
+              Default
+            </button>
+          </>
+        )}
+
+        <div className="w-px h-5 bg-gray-600 mx-1" />
+
         {/* Dataset */}
         <select
           value={datasetIdx}
@@ -1152,9 +1139,7 @@ export default function LabelingTool({
         {/* Navigation */}
         <div className="flex items-center gap-0.5">
           <button
-            onClick={() =>
-              confirmAndNav(() => setImageIdx((i) => Math.max(0, i - 1)))
-            }
+            onClick={() => confirmAndNav(() => setImageIdx((i) => Math.max(0, i - 1)))}
             disabled={imageIdx === 0}
             className="px-2 py-1 bg-gray-700 rounded-l border border-gray-600 disabled:opacity-30 hover:bg-gray-600 transition-colors"
           >
@@ -1165,11 +1150,7 @@ export default function LabelingTool({
           </span>
           <button
             onClick={() =>
-              confirmAndNav(() =>
-                setImageIdx((i) =>
-                  Math.min(dataset.files.length - 1, i + 1),
-                ),
-              )
+              confirmAndNav(() => setImageIdx((i) => Math.min(dataset.files.length - 1, i + 1)))
             }
             disabled={imageIdx === dataset.files.length - 1}
             className="px-2 py-1 bg-gray-700 rounded-r border border-gray-600 disabled:opacity-30 hover:bg-gray-600 transition-colors"
@@ -1178,10 +1159,7 @@ export default function LabelingTool({
           </button>
         </div>
 
-        <span
-          className="text-gray-400 text-xs truncate max-w-[180px]"
-          title={imageName}
-        >
+        <span className="text-gray-400 text-xs truncate max-w-[180px]" title={imageName}>
           {imageName}
         </span>
 
@@ -1199,11 +1177,7 @@ export default function LabelingTool({
             }`}
             title={`${t === "brush" ? "B" : t === "eraser" ? "E" : "H"}`}
           >
-            {t === "brush"
-              ? "Brush (B)"
-              : t === "eraser"
-                ? "Eraser (E)"
-                : "Pan (H)"}
+            {t === "brush" ? "Brush (B)" : t === "eraser" ? "Eraser (E)" : "Pan (H)"}
           </button>
         ))}
 
@@ -1212,39 +1186,23 @@ export default function LabelingTool({
         {/* Brush Size */}
         <label className="flex items-center gap-1.5">
           <span className="text-gray-400">Size:</span>
-          <input
-            type="range"
-            min={1}
-            max={50}
-            value={brushSize}
-            onChange={(e) => setBrushSize(Number(e.target.value))}
-            className="w-20"
-          />
+          <input type="range" min={1} max={50} value={brushSize}
+            onChange={(e) => setBrushSize(Number(e.target.value))} className="w-20" />
           <span className="w-6 tabular-nums text-right">{brushSize}</span>
         </label>
 
         {/* Opacity */}
         <label className="flex items-center gap-1.5">
           <span className="text-gray-400">Opacity:</span>
-          <input
-            type="range"
-            min={5}
-            max={100}
-            value={Math.round(maskOpacity * 100)}
-            onChange={(e) => setMaskOpacity(Number(e.target.value) / 100)}
-            className="w-20"
-          />
-          <span className="w-8 tabular-nums text-right">
-            {Math.round(maskOpacity * 100)}%
-          </span>
+          <input type="range" min={5} max={100} value={Math.round(maskOpacity * 100)}
+            onChange={(e) => setMaskOpacity(Number(e.target.value) / 100)} className="w-20" />
+          <span className="w-8 tabular-nums text-right">{Math.round(maskOpacity * 100)}%</span>
         </label>
 
         <button
           onClick={() => setShowMask((p) => !p)}
           className={`px-2 py-1 rounded transition-colors ${
-            showMask
-              ? "bg-blue-600 text-white"
-              : "bg-gray-700 border border-gray-600"
+            showMask ? "bg-blue-600 text-white" : "bg-gray-700 border border-gray-600"
           }`}
           title="V to toggle"
         >
@@ -1256,37 +1214,22 @@ export default function LabelingTool({
         {/* Brightness */}
         <label className="flex items-center gap-1.5">
           <span className="text-gray-400">Bright:</span>
-          <input
-            type="range"
-            min={-80}
-            max={80}
-            value={brightness}
-            onChange={(e) => setBrightness(Number(e.target.value))}
-            className="w-16"
-          />
+          <input type="range" min={-80} max={80} value={brightness}
+            onChange={(e) => setBrightness(Number(e.target.value))} className="w-16" />
           <span className="w-8 tabular-nums text-right">{brightness}</span>
         </label>
 
         {/* Contrast */}
         <label className="flex items-center gap-1.5">
           <span className="text-gray-400">Contrast:</span>
-          <input
-            type="range"
-            min={-80}
-            max={80}
-            value={contrast}
-            onChange={(e) => setContrast(Number(e.target.value))}
-            className="w-16"
-          />
+          <input type="range" min={-80} max={80} value={contrast}
+            onChange={(e) => setContrast(Number(e.target.value))} className="w-16" />
           <span className="w-8 tabular-nums text-right">{contrast}</span>
         </label>
 
         {(brightness !== 0 || contrast !== 0) && (
           <button
-            onClick={() => {
-              setBrightness(0);
-              setContrast(0);
-            }}
+            onClick={() => { setBrightness(0); setContrast(0); }}
             className="px-1.5 py-0.5 bg-gray-700 rounded border border-gray-600 hover:bg-gray-600 transition-colors text-xs"
           >
             Reset
@@ -1296,18 +1239,12 @@ export default function LabelingTool({
 
       {/* Toolbar Row 2 */}
       <div className="flex flex-wrap items-center gap-2 px-3 py-1 bg-gray-800/80 border-b border-gray-700">
-        <button
-          onClick={undo}
-          disabled={undoCount === 0}
-          className="px-2 py-0.5 bg-gray-700 rounded border border-gray-600 disabled:opacity-30 hover:bg-gray-600 transition-colors"
-        >
+        <button onClick={undo} disabled={undoCount === 0}
+          className="px-2 py-0.5 bg-gray-700 rounded border border-gray-600 disabled:opacity-30 hover:bg-gray-600 transition-colors">
           Undo
         </button>
-        <button
-          onClick={redo}
-          disabled={redoCount === 0}
-          className="px-2 py-0.5 bg-gray-700 rounded border border-gray-600 disabled:opacity-30 hover:bg-gray-600 transition-colors"
-        >
+        <button onClick={redo} disabled={redoCount === 0}
+          className="px-2 py-0.5 bg-gray-700 rounded border border-gray-600 disabled:opacity-30 hover:bg-gray-600 transition-colors">
           Redo
         </button>
 
@@ -1323,70 +1260,47 @@ export default function LabelingTool({
         >
           Save Mask
         </button>
-        <button
-          onClick={saveMask}
-          className="px-2 py-0.5 bg-gray-700 rounded border border-gray-600 hover:bg-gray-600 transition-colors"
-        >
+        <button onClick={saveMask}
+          className="px-2 py-0.5 bg-gray-700 rounded border border-gray-600 hover:bg-gray-600 transition-colors">
           Download
         </button>
-        <button
-          onClick={loadMaskFile}
-          className="px-2 py-0.5 bg-gray-700 rounded border border-gray-600 hover:bg-gray-600 transition-colors"
-        >
+        <button onClick={loadMaskFile}
+          className="px-2 py-0.5 bg-gray-700 rounded border border-gray-600 hover:bg-gray-600 transition-colors">
           Load File
         </button>
-        <button
-          onClick={resetMask}
-          className="px-2 py-0.5 bg-gray-700 rounded border border-gray-600 hover:bg-gray-600 transition-colors"
-        >
+        <button onClick={resetMask}
+          className="px-2 py-0.5 bg-gray-700 rounded border border-gray-600 hover:bg-gray-600 transition-colors">
           Reset
         </button>
 
         <div className="w-px h-5 bg-gray-600 mx-1" />
 
-        <button
-          onClick={fitToView}
+        <button onClick={fitToView}
           className="px-2 py-0.5 bg-gray-700 rounded border border-gray-600 hover:bg-gray-600 transition-colors"
-          title="F"
-        >
+          title="F">
           Fit
         </button>
-        <span className="tabular-nums text-gray-400">
-          Zoom: {zoomDisplay}%
-        </span>
+        <span className="tabular-nums text-gray-400">Zoom: {zoomDisplay}%</span>
 
         <div className="w-px h-5 bg-gray-600 mx-1" />
 
         {/* Clean Noise */}
-        <button
-          onClick={() => cleanNoise(noiseSize)}
+        <button onClick={() => cleanNoise(noiseSize)}
           className="px-2 py-0.5 bg-orange-700 rounded border border-orange-600 hover:bg-orange-600 transition-colors"
-          title="Remove small isolated mask regions"
-        >
+          title="Remove small isolated mask regions">
           Clean Noise
         </button>
         <label className="flex items-center gap-1">
           <span className="text-gray-400 text-xs">min:</span>
-          <input
-            type="range"
-            min={5}
-            max={500}
-            value={noiseSize}
-            onChange={(e) => setNoiseSize(Number(e.target.value))}
-            className="w-14"
-          />
-          <span className="w-8 tabular-nums text-xs text-right">
-            {noiseSize}px
-          </span>
+          <input type="range" min={5} max={500} value={noiseSize}
+            onChange={(e) => setNoiseSize(Number(e.target.value))} className="w-14" />
+          <span className="w-8 tabular-nums text-xs text-right">{noiseSize}px</span>
         </label>
 
         {dirty && (
-          <span className="text-yellow-400 ml-1 animate-pulse">
-            * Unsaved
-          </span>
+          <span className="text-yellow-400 ml-1 animate-pulse">* Unsaved</span>
         )}
 
-        {/* Save status indicator */}
         {saveStatus === "saving" && (
           <span className="text-blue-400 ml-1 text-xs flex items-center gap-1">
             <span className="w-3 h-3 border-2 border-blue-400 border-t-transparent rounded-full animate-spin inline-block" />
@@ -1401,9 +1315,7 @@ export default function LabelingTool({
         )}
 
         {autoSaved && saveStatus === "idle" && (
-          <span className="text-green-400/70 ml-1 text-xs">
-            Auto-saved
-          </span>
+          <span className="text-green-400/70 ml-1 text-xs">Auto-saved</span>
         )}
 
         <div className="flex-1" />
@@ -1447,14 +1359,11 @@ export default function LabelingTool({
       <div className="flex items-center gap-4 px-3 py-1 bg-gray-800 border-t border-gray-700 text-xs text-gray-400">
         <span>{imageInfo || "Move cursor over image"}</span>
         <div className="flex-1" />
-        {customRoot && (
-          <span className="text-blue-400/60 truncate max-w-[400px]">
-            {customRoot}
-          </span>
+        {rootDirName && (
+          <span className="text-blue-400/60">{rootDirName}/</span>
         )}
         <span>
-          Dataset: {dataset.name} | Image {imageIdx + 1}/
-          {dataset.files.length}
+          Dataset: {dataset.name} | Image {imageIdx + 1}/{dataset.files.length}
         </span>
       </div>
     </div>
